@@ -244,6 +244,28 @@ sudo loki-protection whitelist list
     sudo journalctl -u loki-protection -n 20   # daemon_unclean_restart のCriticalログを確認
     ```
 
+- **systemdサービスのハードニング（T5-2）**: `systemd/loki-protection.service` に以下のサンドボックス設定を適用しています。
+  - `NoNewPrivileges=true`（root実行と両立: 既に持つroot権限は制限されず、setuidバイナリ経由の権限追加取得のみを禁止）
+  - `ProtectSystem=full`（`/usr`, `/boot`, `/efi`, `/etc` を読み取り専用化）+ `ProtectHome=read-only`（`/home`, `/root`, `/run/user` を読み取り専用化）
+  - `ReadWritePaths=/etc/loki-protection /etc/passwd /etc/shadow -/etc/ufw -/root/.ssh`（Loki Protection自身の設定・UFWルールファイル・既定の`protection_mode: immutable`対象への書き込みに必要な範囲のみ許可。`/etc/ufw`と`/root/.ssh`は`-`プレフィックスにより、ufw未インストールやSSH鍵未作成でパスが存在しない環境でも起動失敗にならないようにしています）
+  - `CapabilityBoundingSet`をUFW操作(`CAP_NET_ADMIN`/`CAP_NET_RAW`)・immutable制御(`CAP_LINUX_IMMUTABLE`)・保護ファイル読み取り(`CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH`)・プロセス監査(`CAP_SYS_PTRACE`)・`chattr`のUID非依存動作(`CAP_FOWNER`)に必要な最小限へ絞り込み
+  - `ProtectKernelModules` / `ProtectKernelTunables` / `ProtectKernelLogs` / `ProtectControlGroups` / `RestrictSUIDSGID` / `LockPersonality` / `UMask=0077` を有効化（既知の副作用がほぼない標準的な追加ハードニング）
+  - **`MemoryDenyWriteExecute` は既定でコメントアウトしています**（CPythonのネイティブ拡張と衝突する既知の報告があり、この開発環境では実機検証ができなかったため）。有効化する場合は必ず実機で動作確認してください。
+  - **検証状況**: `systemd-analyze verify` によるユニットファイルの構文検証、および `systemd-analyze security --offline=true` による静的な露出度解析はこの開発環境で実施済みです（結果: `Overall exposure level: 6.3 MEDIUM` ── UFW操作・ファイル整合性監視・immutable制御に必要な権限を意図的に残しているため、最大限厳格な設定より露出度は高めですが、これは機能要件との明示的なトレードオフです）。**ただし、実際にsystemdサービスとして起動した状態での機能動作確認（inbound自動遮断・整合性監視・chattr・デスクトップ通知等）は、この開発環境にroot権限で稼働できる実機が無いためできていません。** 導入時は必ず以下の手順で実機検証してください。
+    ```bash
+    sudo systemctl daemon-reload
+    sudo systemd-analyze security loki-protection.service   # 静的な露出度スコアを確認（インストール後の実ユニットに対して）
+    sudo systemctl restart loki-protection
+    sudo systemctl status loki-protection    # Active: active (running) であること
+    # 各モジュールが実際にサンドボックス内で動作することを確認:
+    #  - inbound自動遮断: 未許可IPからの接続を模擬し、UFWルールが実際に反映されるか
+    #    （CAP_NET_ADMIN + /etc/ufw のReadWritePaths検証）
+    #  - 整合性監視: /etc/passwd 等への変更検知が動作するか
+    #  - protection_mode: immutable を使う場合: chattr +i が実際に成功するか
+    #  - デスクトップ通知: Criticalアラート発生時に通知が表示されるか
+    #    （/run/user/<uid>/bus への到達性の検証。ProtectHome=read-onlyの影響を最も受けやすい経路）
+    ```
+
 ## 8. プロジェクト構成
 
 ```

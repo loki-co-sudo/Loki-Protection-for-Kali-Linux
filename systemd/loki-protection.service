@@ -16,8 +16,54 @@ RestartSec=5
 # デーモンが30秒間WATCHDOG=1を送信しなければハングとみなし、systemdが強制終了→再起動する
 WatchdogSec=30
 User=root
-# root権限が必須（ネットワーク接続情報取得・UFW操作・/etc/shadow監視のため）
-NoNewPrivileges=false
+# root権限プロセスとして起動するが、GAINできる権限をここで宣言した範囲に絞る
+# （NoNewPrivilegesは"既に持つroot権限"は制限せず、"setuidバイナリ実行等による
+# 権限の追加取得"のみを禁止するため、root実行と両立する）
+NoNewPrivileges=true
+
+# T5-2: サービスハードニング（段階適用。root権限が必要な機能を壊さない範囲で）
+# ---------------------------------------------------------------------------
+# ProtectSystem=full: /usr, /boot, /efi, /etc を読み取り専用にする
+#   （=strict ではなくfullを選ぶ理由: strictは/run, /varも読み取り専用にするため、
+#     pidファイル(/run)・クラッシュマーカー(/run)・ログ(/var/log)の書き込み用に
+#     追加のReadWritePathsが必要になり、このリポジトリでは実機(root/systemd)での
+#     検証ができないため、未検証のRO化対象を増やさない方を優先した）
+# /etc が読み取り専用になるため、config.json自体は起動時に読めるが、
+# Loki Protection自身が書き込む先（バックアップ・マーカー等）とUFW設定ファイル、
+# および protection_mode: immutable の既定監視対象(/etc/passwd, /etc/shadow)への
+# chattr操作のために、必要な範囲だけ明示的に書き込み許可する。
+ProtectSystem=full
+# ProtectHome=read-only: /home, /root, /run/user を読み取り専用にする
+#   （trueやtmpfsにすると/root/.sshやデスクトップ通知に使う/run/user/<uid>/busが
+#     見えなくなり、モジュールB(整合性監視)とモジュールC(デスクトップ通知)が
+#     壊れるため、read-onlyを選択。/root/.sshへのimmutable(chattr)適用のためだけ
+#     ReadWritePathsで個別に書き込み許可する）
+ProtectHome=read-only
+# "-" プレフィックス: 対象パスが存在しなくても起動失敗にしない（systemd.exec(5)）。
+# /etc/ufw は ufw 未インストール環境（本ツールはufw非依存でも動作を継続する設計）、
+# /root/.ssh はSSHキー未作成のrootアカウントでは存在しないため、どちらも
+# 「存在すれば書き込み許可、無ければ無視」として必須起動要件から切り離す
+# （これらを必須にすると、ufw未導入や鍵未作成という正常な構成差でデーモン全体が
+#   起動不能になり得るため）。
+ReadWritePaths=/etc/loki-protection /etc/passwd /etc/shadow -/etc/ufw -/root/.ssh
+# ※ protection_mode: immutable を上記以外のパス（/etc配下等）に設定する場合は、
+#   このReadWritePathsに当該パスを追加しないとchattr +iが失敗する
+#   （失敗時もCritical化せず警告ログに留まり、デーモン自体はクラッシュしない）。
+
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_LINUX_IMMUTABLE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_FOWNER
+
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# 新規作成ファイル(ログ・PIDファイル・バックアップディレクトリ等)を既定で
+# 世界読み取り不可にする（integrity-backup配下の明示的なchmod(0600/0700)と方向性が一致）
+UMask=0077
+# MemoryDenyWriteExecute: CPython自体のJIT的な動作(psutil等のCネイティブ拡張含む)と
+# 稀に衝突する既知の報告があるため、有効化する場合は実機で必ず動作確認すること。
+# MemoryDenyWriteExecute=true
 
 [Install]
 WantedBy=multi-user.target
