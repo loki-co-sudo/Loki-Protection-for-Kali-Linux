@@ -1,6 +1,7 @@
 {
   "scan_interval_sec": 1,
   "log_path": "/var/log/loki-protection.log",
+  "log_append_only": false,
   "pid_file": "/run/loki-protection.pid",
   "network": {
     "enabled": true,
@@ -32,7 +33,8 @@
       "/root/.ssh"
     ],
     "protection_mode": "off",
-    "ignore_paths": []
+    "ignore_paths": [],
+    "watch_config_file": true
   },
   "process": {
     "enabled": true,

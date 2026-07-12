@@ -27,13 +27,19 @@ class LokiProtectionDaemon:
         config: dict[str, Any],
         dry_run: bool = False,
         crash_marker_path: str | Path | None = None,
+        config_path: str | Path | None = None,
     ) -> None:
         self._config = config
         self._dry_run = dry_run
+        # T5-3: IntegrityMonitorへ渡し、config.json自体の改ざん検知に使う
+        self._config_path = config_path
         self._stop_event = threading.Event()
         self._threads: list[threading.Thread] = []
 
-        self._logger = setup_event_logger(config.get("log_path", "/var/log/loki-protection.log"))
+        self._logger = setup_event_logger(
+            config.get("log_path", "/var/log/loki-protection.log"),
+            append_only=config.get("log_append_only", False),
+        )
         self._alert_manager = AlertManager(
             self._logger, notification_enabled=config.get("notification", {}).get("enabled", True)
         )
@@ -94,7 +100,12 @@ class LokiProtectionDaemon:
         if self._config.get("integrity", {}).get("enabled", True):
             self._threads.append(
                 IntegrityMonitor(
-                    self._config, self._alert_manager, self._stop_event, self._logger, dry_run=self._dry_run
+                    self._config,
+                    self._alert_manager,
+                    self._stop_event,
+                    self._logger,
+                    dry_run=self._dry_run,
+                    config_path=self._config_path,
                 )
             )
         if self._config.get("process", {}).get("enabled", True):

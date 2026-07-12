@@ -3,9 +3,14 @@ import logging
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from loki_protection.logging_utils import LOGGER_NAME, log_event, setup_event_logger
+from loki_protection.logging_utils import (
+    LOGGER_NAME,
+    _AppendOnlyRotatingFileHandler,
+    log_event,
+    setup_event_logger,
+)
 
 # パッチ前に実物を退避しておく。setUp内でモック化した後にモック自身から読むと
 # アサーションがモックの自己比較になり検証として無意味になるため。
@@ -84,6 +89,86 @@ class LoggingUtilsTest(unittest.TestCase):
             self.assertEqual(len(lines), 1)
             record = json.loads(lines[0])
             self.assertEqual(record["event_type"], "unknown_inbound_connection")
+
+
+class AppendOnlyLogHandlerTest(unittest.TestCase):
+    """T5-3: log_append_only=True でログファイルへ chattr +a を付与し、削除・過去分の改ざんを防ぐ。"""
+
+    def setUp(self):
+        logging.getLogger(LOGGER_NAME).handlers.clear()
+        patcher = patch("logging.handlers.SysLogHandler")
+        self.addCleanup(patcher.stop)
+        mock_syslog_handler_cls = patcher.start()
+        mock_syslog_handler_cls.LOG_DAEMON = _REAL_LOG_DAEMON
+        mock_syslog_handler_cls.return_value = logging.NullHandler()
+
+    def test_apply_calls_chattr_plus_a_on_creation(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            with patch("loki_protection.logging_utils.subprocess.run") as mock_run, patch(
+                "loki_protection.logging_utils.os.geteuid", return_value=0
+            ):
+                mock_run.return_value = MagicMock(returncode=0)
+                handler = _AppendOnlyRotatingFileHandler(
+                    str(log_path), maxBytes=10, backupCount=1, encoding="utf-8", chattr_path="/usr/bin/chattr"
+                )
+                mock_run.assert_called_once_with(
+                    ["/usr/bin/chattr", "+a", str(log_path)],
+                    check=False,
+                    timeout=10,
+                    capture_output=True,
+                    text=True,
+                )
+            handler.close()
+
+    def test_rollover_removes_append_only_before_rename_and_reapplies_after(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            with patch("loki_protection.logging_utils.subprocess.run") as mock_run, patch(
+                "loki_protection.logging_utils.os.geteuid", return_value=0
+            ):
+                mock_run.return_value = MagicMock(returncode=0)
+                handler = _AppendOnlyRotatingFileHandler(
+                    str(log_path), maxBytes=10, backupCount=1, encoding="utf-8", chattr_path="/usr/bin/chattr"
+                )
+                mock_run.reset_mock()
+                handler.doRollover()
+
+                calls = [c.args[0] for c in mock_run.call_args_list]
+                # rename前に-aを外さないと、append-only属性がrename自体を拒否してしまう
+                self.assertEqual(calls[0], ["/usr/bin/chattr", "-a", str(log_path)])
+                # 新しいアクティブファイルだけでなく、ローテーションで生まれた旧世代
+                # (loki.log.1)にも+aを再付与し、過去ログも保護対象に含める
+                self.assertIn(["/usr/bin/chattr", "+a", str(log_path)], calls[1:])
+                self.assertIn(["/usr/bin/chattr", "+a", f"{log_path}.1"], calls[1:])
+            handler.close()
+
+    def test_unavailable_chattr_warns_but_does_not_raise(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            handler = _AppendOnlyRotatingFileHandler(
+                str(log_path), maxBytes=10, backupCount=1, encoding="utf-8", chattr_path=None
+            )
+            handler.close()  # 例外を出さないこと
+
+    def test_setup_event_logger_uses_append_only_handler_when_enabled(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            with patch("loki_protection.logging_utils.shutil.which", return_value=None):
+                logger = setup_event_logger(str(log_path), append_only=True)
+
+            file_handlers = [h for h in logger.handlers if isinstance(h, logging.handlers.RotatingFileHandler)]
+            self.assertEqual(len(file_handlers), 1)
+            self.assertIsInstance(file_handlers[0], _AppendOnlyRotatingFileHandler)
+
+    def test_setup_event_logger_uses_plain_handler_when_disabled(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            logger = setup_event_logger(str(log_path), append_only=False)
+
+            file_handlers = [h for h in logger.handlers if isinstance(h, logging.handlers.RotatingFileHandler)]
+            self.assertEqual(len(file_handlers), 1)
+            self.assertNotIsInstance(file_handlers[0], _AppendOnlyRotatingFileHandler)
 
 
 if __name__ == "__main__":

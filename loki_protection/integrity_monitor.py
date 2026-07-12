@@ -113,10 +113,17 @@ class IntegrityMonitor(threading.Thread):
         stop_event: threading.Event,
         logger: logging.Logger | None = None,
         dry_run: bool = False,
+        config_path: str | Path | None = None,
     ) -> None:
         super().__init__(name="IntegrityMonitor", daemon=True)
         self._cfg = config.get("integrity", {})
         self._watch_paths: list[str] = list(self._cfg.get("watch_paths", []))
+        # T5-3: 実際に読み込まれた設定ファイル自体も改ざん検知対象に加える
+        # （watch_config_file、既定true）。
+        if config_path is not None and self._cfg.get("watch_config_file", True):
+            config_path_str = str(config_path)
+            if config_path_str not in self._watch_paths:
+                self._watch_paths.append(config_path_str)
         self._alert = alert_manager
         self._stop_event = stop_event
         self._logger = logger

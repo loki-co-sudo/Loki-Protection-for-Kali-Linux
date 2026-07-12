@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import logging
 import logging.handlers
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 LOGGER_NAME = "loki_protection"
+_AUTODETECT = object()
 
 
 class _JsonLinesFormatter(logging.Formatter):
@@ -34,12 +38,78 @@ class _JsonLinesFormatter(logging.Formatter):
         )
 
 
-def setup_event_logger(log_path: str) -> logging.Logger:
+def _run_chattr(flag: str, path: str, chattr_path: str) -> bool:
+    cmd = [chattr_path, flag, path]
+    if os.geteuid() != 0:
+        cmd = ["sudo", *cmd]
+    try:
+        result = subprocess.run(cmd, check=False, timeout=10, capture_output=True, text=True)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0
+
+
+class _AppendOnlyRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """T5-3: ログファイルへ chattr +a (append-only) を付与し、削除・過去分の改ざんを防ぐ。
+
+    RotatingFileHandler のローテーションはファイルの rename を伴うが、append-only属性が
+    付いたファイルはカーネルが rename/unlink 自体を拒否する（IS_APPEND(inode)チェック）。
+    そのためローテーション直前に一時的に -a を外し、ローテーション後の新ファイル・
+    既存の世代ファイル（.1〜.backupCount）双方へ +a を再付与することで、tail -f的な
+    追記と定期ローテーションを両立させつつ、過去分（ローテーション済み）のログも
+    保護対象に含める（さもないとローテーション直後の旧世代ファイルだけ無防備になる）。
+    """
+
+    def __init__(self, *args: Any, chattr_path: str | None = _AUTODETECT, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # chattr_path省略時のみ自動検出。明示的にNoneを渡した場合は
+        # 「chattr利用不可」を強制するテスト用の経路として扱う（他モジュールと同じ規約）。
+        self._chattr_path = shutil.which("chattr") if chattr_path is _AUTODETECT else chattr_path
+        self._apply_append_only(self.baseFilename)
+
+    def doRollover(self) -> None:
+        if self._chattr_path:
+            _run_chattr("-a", self.baseFilename, self._chattr_path)
+        super().doRollover()
+        self._apply_append_only(self.baseFilename)
+        if self._chattr_path:
+            for backup_path in self._existing_backup_paths():
+                _run_chattr("+a", backup_path, self._chattr_path)
+
+    def _existing_backup_paths(self) -> list[str]:
+        if not self.backupCount:
+            return []
+        return [
+            f"{self.baseFilename}.{i}"
+            for i in range(1, self.backupCount + 1)
+            if os.path.exists(f"{self.baseFilename}.{i}")
+        ]
+
+    def _apply_append_only(self, path: str) -> None:
+        if not self._chattr_path:
+            print(
+                "[loki-protection] 警告: chattr コマンドが見つからないため"
+                f" ログの append-only 保護 (+a) を適用できません: {path}",
+                file=sys.stderr,
+            )
+            return
+        if not _run_chattr("+a", path, self._chattr_path):
+            print(
+                f"[loki-protection] 警告: {path} への chattr +a 付与に失敗しました"
+                "（対応していないファイルシステムの可能性があります）。",
+                file=sys.stderr,
+            )
+
+
+def setup_event_logger(log_path: str, append_only: bool = False) -> logging.Logger:
     """検知・遮断イベントを JSON Lines 形式で書き出す専用ロガーを構築する。
 
     指定パスに書き込めない場合（権限不足など）はカレントディレクトリ配下に
     フォールバックし、標準エラーにも警告を出す。セキュリティソフト自体が
     ログ書き込み失敗で停止することがないようにする。
+
+    append_only=True の場合（T5-3、既定false）、ログファイルへ chattr +a を
+    付与し、攻撃者による過去ログの削除・上書きを防ぐ。
     """
     logger = logging.getLogger(LOGGER_NAME)
     logger.setLevel(logging.INFO)
@@ -48,10 +118,12 @@ def setup_event_logger(log_path: str) -> logging.Logger:
     if logger.handlers:
         return logger
 
+    handler_cls = _AppendOnlyRotatingFileHandler if append_only else logging.handlers.RotatingFileHandler
+
     target_path = Path(log_path)
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        handler: logging.Handler = logging.handlers.RotatingFileHandler(
+        handler: logging.Handler = handler_cls(
             target_path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
         )
     except OSError as exc:
@@ -61,9 +133,7 @@ def setup_event_logger(log_path: str) -> logging.Logger:
             f" 代わりに {fallback_path} を使用します。",
             file=sys.stderr,
         )
-        handler = logging.handlers.RotatingFileHandler(
-            fallback_path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
-        )
+        handler = handler_cls(fallback_path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
 
     # ファイルは JSON Lines を厳守（運用ログも JSON に包む）。
     handler.setFormatter(_JsonLinesFormatter())

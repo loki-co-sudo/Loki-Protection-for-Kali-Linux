@@ -1,8 +1,14 @@
+import copy
+import threading
+import time
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from loki_protection.integrity_monitor import _TargetPathHandler
+from loki_protection.config import DEFAULT_CONFIG
+from loki_protection.integrity_monitor import IntegrityMonitor, _TargetPathHandler
 
 
 def _event(event_type, src_path, dest_path=None, is_directory=False):
@@ -56,6 +62,72 @@ class TargetPathHandlerIgnorePathsTest(unittest.TestCase):
         )
         handler._handle(_event("modified", "/etc/passwd"))
         alert_manager.alert.assert_called_once()
+
+
+class ConfigFileWatchTest(unittest.TestCase):
+    """T5-3: 実際に読み込まれたconfig.json自体も改ざん検知対象に自動的に含める。"""
+
+    def _make_config(self):
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["integrity"]["watch_paths"] = []
+        return cfg
+
+    def test_config_path_is_added_to_watch_paths_by_default(self):
+        monitor = IntegrityMonitor(
+            self._make_config(), MagicMock(), threading.Event(), config_path="/etc/loki-protection/config.json"
+        )
+        self.assertIn("/etc/loki-protection/config.json", monitor._watch_paths)
+
+    def test_config_path_not_duplicated_if_already_in_watch_paths(self):
+        cfg = self._make_config()
+        cfg["integrity"]["watch_paths"] = ["/etc/loki-protection/config.json"]
+        monitor = IntegrityMonitor(cfg, MagicMock(), threading.Event(), config_path="/etc/loki-protection/config.json")
+        self.assertEqual(monitor._watch_paths.count("/etc/loki-protection/config.json"), 1)
+
+    def test_watch_config_file_false_opts_out(self):
+        cfg = self._make_config()
+        cfg["integrity"]["watch_config_file"] = False
+        monitor = IntegrityMonitor(cfg, MagicMock(), threading.Event(), config_path="/etc/loki-protection/config.json")
+        self.assertNotIn("/etc/loki-protection/config.json", monitor._watch_paths)
+
+    def test_no_config_path_leaves_watch_paths_untouched(self):
+        monitor = IntegrityMonitor(self._make_config(), MagicMock(), threading.Event(), config_path=None)
+        self.assertEqual(monitor._watch_paths, [])
+
+
+class ConfigTamperDetectionEndToEndTest(unittest.TestCase):
+    """T5-3受け入れ条件: 設定ファイルの改ざんが実際にCritical検知されること（実ファイルシステムで検証）。"""
+
+    def test_config_file_change_triggers_critical_alert(self):
+        with TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text('{"a": 1}', encoding="utf-8")
+
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["integrity"]["watch_paths"] = []
+            alert_manager = MagicMock()
+            stop_event = threading.Event()
+            monitor = IntegrityMonitor(cfg, alert_manager, stop_event, config_path=str(config_path))
+            monitor.start()
+            try:
+                deadline = time.monotonic() + 5
+                while monitor._observer is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                time.sleep(0.3)  # observer.start()完了を待つ猶予
+
+                config_path.write_text('{"a": 2}', encoding="utf-8")
+
+                deadline = time.monotonic() + 5
+                while not alert_manager.alert.called and time.monotonic() < deadline:
+                    time.sleep(0.1)
+            finally:
+                stop_event.set()
+                monitor.join(timeout=5)
+
+            alert_manager.alert.assert_called()
+            kwargs = alert_manager.alert.call_args.kwargs
+            self.assertEqual(kwargs["severity"], "critical")
+            self.assertEqual(kwargs["details"]["path"], str(config_path))
 
 
 if __name__ == "__main__":

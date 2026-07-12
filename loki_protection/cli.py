@@ -109,7 +109,7 @@ def _cmd_init_config(args: argparse.Namespace) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    daemon = LokiProtectionDaemon(config, dry_run=args.dry_run)
+    daemon = LokiProtectionDaemon(config, dry_run=args.dry_run, config_path=args.config)
     daemon.start(foreground=True)
     return 0
 

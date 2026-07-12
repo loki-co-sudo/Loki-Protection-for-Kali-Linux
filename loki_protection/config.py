@@ -15,6 +15,10 @@ DEFAULT_CONFIG_PATH = "/etc/loki-protection/config.json"
 DEFAULT_CONFIG: dict[str, Any] = {
     "scan_interval_sec": 1,
     "log_path": "/var/log/loki-protection.log",
+    # T5-3: ログファイルにchattr +aを付与し、削除・先頭からの上書き（過去分の改ざん）を防ぐ。
+    # 既定false（opt-in）。ローテーション時は一時的に-aを外し、新ファイル作成後に
+    # +aを再付与する。CAP_LINUX_IMMUTABLE権限が必要（systemdユニットには既定で含まれる）。
+    "log_append_only": False,
     "pid_file": "/run/loki-protection.pid",
     "network": {
         "enabled": True,
@@ -69,6 +73,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # T4-1: Loki Hearing (ai-edr) 等が隔離(quarantine)でファイルを移動した際の
         # 誤検知を避けるための除外パス（ai-edrの隔離先ディレクトリ等）。既定は空。
         "ignore_paths": [],
+        # T5-3: 起動時に指定された --config のパス自体も自動的に監視対象へ加える
+        # （watch_pathsへの手動追加は不要）。config.json改ざんもCritical検知の対象にする。
+        # 既定true（opt-out）。protection_mode: immutable と併用する場合、config.json自体が
+        # chattr +i の対象になり `loki-protection whitelist add` 等が失敗するようになる点に注意
+        # （詳細はREADME参照）。
+        "watch_config_file": True,
     },
     "process": {
         "enabled": True,

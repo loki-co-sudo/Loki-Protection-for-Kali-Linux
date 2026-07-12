@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from loki_protection.config import DEFAULT_CONFIG
 from loki_protection.daemon import LokiProtectionDaemon
+from loki_protection.integrity_monitor import IntegrityMonitor
 
 
 def _make_config(tmp_dir: str) -> dict:
@@ -82,6 +83,31 @@ class DaemonSdNotifyTest(unittest.TestCase):
             with patch("loki_protection.daemon.sd_notify") as mock_notify:
                 daemon.stop()
                 mock_notify.assert_any_call("STOPPING=1")
+
+
+class DaemonConfigPathWiringTest(unittest.TestCase):
+    """T5-3: --config で読み込んだ設定ファイル自身がIntegrityMonitorの監視対象へ渡ること。"""
+
+    def test_config_path_reaches_integrity_monitor_watch_paths(self):
+        with TemporaryDirectory() as tmp:
+            marker_path = Path(tmp) / "alive"
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text("{}", encoding="utf-8")
+
+            cfg = _make_config(tmp)
+            cfg["integrity"]["enabled"] = True
+            cfg["integrity"]["watch_paths"] = []
+
+            daemon = LokiProtectionDaemon(
+                cfg, dry_run=True, crash_marker_path=marker_path, config_path=str(config_path)
+            )
+            daemon.start(foreground=False)
+            try:
+                integrity_threads = [t for t in daemon._threads if isinstance(t, IntegrityMonitor)]
+                self.assertEqual(len(integrity_threads), 1)
+                self.assertIn(str(config_path), integrity_threads[0]._watch_paths)
+            finally:
+                daemon.stop()
 
 
 if __name__ == "__main__":

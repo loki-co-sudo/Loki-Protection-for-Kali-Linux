@@ -27,6 +27,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
   - 詳細と副作用の注意は「4. 安全に使うための注意事項」を参照
 - UID 0（root）で新規に起動したプロセスを毎秒監査し、`nc` / `bash` / `python3` などの不審なプロセス名を持つプロセスが root 権限で起動した場合に Critical アラート
 - **相互ホワイトリスト（`process.ignore_paths` / `ignore_cmdline_substrings`, `integrity.ignore_paths`）**: Loki Hearing (ai-edr) 等、同一ホストで併用する正当なroot権限ツールとの誤検知を抑制。詳細は「4. 安全に使うための注意事項」の「Loki Hearing (ai-edr) と併用する場合の推奨設定」を参照
+- **設定ファイル自体の改ざん検知（`integrity.watch_config_file`, 既定 `true`, opt-out）**: 実際に読み込まれた `config.json` 自体も自動的に整合性監視対象へ加え、想定外の変更を Critical 検知する（`watch_paths` への手動追加は不要）。`protection_mode` を `"restore"`/`"immutable"` にしていれば config.json 自体も予防対象になる（副作用の注意は「4. 安全に使うための注意事項」参照）
 
 ### モジュールC: アラート・通知システム
 - `notify-send` によるデスクトップ通知（重要度に応じて urgency / アイコンを変更）
@@ -34,6 +35,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 - `/var/log/loki-protection.log` へ JSON Lines 形式の構造化ログを出力（書き込み権限が無い場合は自動的にフォールバックし、ログ出力の失敗でデーモンが停止することはありません）
   - 検知イベントだけでなく起動メッセージや権限警告などの運用ログも JSON オブジェクトに包んで記録するため、**ファイルの全行が JSON として parse 可能**です（`event_type: "operational"` として区別）。`jq` 等でそのまま処理できます
   - **ログの多重化**: 全ログを `/dev/log` 経由で syslog/journald へも常時多重出力します（ベストエフォート）。ディスク容量枯渇やファイル権限変更などでログファイルへの書き込みが欠落しても、`journalctl` から loki-protection のエントリを確認できます（フィルタの具体的なタグは環境のjournald設定に依存するため、`journalctl | grep loki-protection` 等で確認してください）。`/dev/log` が存在しない環境（コンテナ等）では自動的にスキップされ、デーモンの起動は妨げられません
+  - **ログのappend-only保護（`log_append_only`, 既定 `false`, opt-in）**: 有効化するとログファイルへ `chattr +a` を付与し、攻撃者による過去ログの削除・上書きを防ぐ。ローテーション時は自動的に一時解除→再付与する。詳細は「4. 安全に使うための注意事項」参照
 
 ## 2. 動作環境
 
@@ -133,6 +135,20 @@ T1-1のegress検知を「予防」に格上げする機能です。許可した�
   - スナップショットはデーモン再起動をまたいで維持されます（改ざん後に再起動すると、その時点の内容を新たな「正解」として上書きしてしまうことを防ぐため）。ベースラインをリセットしたい場合は `/etc/loki-protection/integrity-backup/` を手動で削除してから再起動してください。
 - 有効化するには `config.json` の `integrity.protection_mode` を `"immutable"` または `"restore"` にします。
 
+### 設定・ログの改ざん検知（T5-3）
+
+- **`integrity.watch_config_file`（既定 `true`, opt-out）**: 実際に起動時 `--config` で読み込んだ設定ファイル自体を、他の `watch_paths` と同様に自動的に整合性監視対象へ加えます。手動で `watch_paths` に追加する必要はありません。
+  - **`integrity.protection_mode` を `"restore"` にしている場合、config.json も自動復元の対象になります。** つまり `loki-protection whitelist add` 等でCLIから正当に書き換えても、次回の変更検知タイミングで起動時スナップショットへ巻き戻されます。運用上 `whitelist add/remove` を使う場合は、事前にデーモンを停止するか、`protection_mode` を `"off"`/`"immutable"` にしてください。
+  - **`protection_mode` を `"immutable"` にしている場合、config.json も `chattr +i` の対象になります。** デーモン稼働中は `whitelist add/remove` 等の書き込みが失敗します（デーモン停止時に自動解除、または `sudo loki-protection unlock-files` で手動解除）。
+  - 監視自体を無効化したい場合は `integrity.watch_config_file` を `false` にしてください。
+  - **`protection_mode: "off"`（既定）でも検知自体は有効なため、`loki-protection whitelist add/remove` を実行するとCLIによる正当な変更でも「🔒 重要ファイルの変更を検知」Criticalアラートが1件発報されます。** `/etc/passwd` 等の既存の監視対象と同じ挙動（監視対象への変更は変更主体を問わず検知する）ですが、config.json はCLI自身が日常的に書き換えるファイルであるため、想定内のアラートである旨をあらかじめ把握しておいてください。デーモン稼働中に `whitelist add/remove` を使う場合は、このアラートが出ることを前提に運用するか、事前にデーモンを停止してください。
+- **`log_append_only`（既定 `false`, opt-in）**: ログファイル（`log_path`）へ `chattr +a` を付与し、削除・過去分の上書きを防ぎます。
+  - ローテーション（`RotatingFileHandler`、既定10MBごと）時はカーネルが append-only ファイルの rename 自体を拒否するため、Loki Protection が自動的に一時的に `-a` を外してからローテーションし、新しいファイルへ `+a` を再付与します。
+  - `chattr` が利用できない環境（コマンド未インストール等）では警告ログを出して通常のログ出力は継続します（デーモンは停止しません）。
+  - `CAP_LINUX_IMMUTABLE` 権限が必要です（`systemd/loki-protection.service` の `CapabilityBoundingSet` には既定で含まれています）。
+  - 有効化すると、ログファイルの手動削除やローテーション世代数（`backupCount=5`）を超えた古いログの自動削除にも `chattr -a` の解除が必要になる点に注意してください。
+  - **検証状況**: ユニットテストは `chattr` 呼び出し自体をモック化しているため、実際の `chattr -a`/`+a` とファイル rename の相互作用（append-onlyファイルのrename拒否・O_APPENDでの書き込み継続等）は、この開発環境にroot権限で稼働できる実機が無く検証できていません（T5-2の`systemd-analyze security`と同様の制約）。導入時は非本番環境で `sudo loki-protection run` を実際に動かし、10MBを超えるログ出力でローテーションを発生させ、`lsattr` で `.log` と `.log.1`〜`.5` すべてに `a` 属性が付与されることを確認してください。
+
 ### Loki Hearing (ai-edr) と併用する場合の推奨設定
 
 同一ホストで Loki Protection と [Loki Hearing (ai-edr)](../Loki%20Hearing/) を併用する場合、役割分担は明確です:
@@ -168,6 +184,7 @@ Loki Protection はプロセスを kill/quarantine しません（検知して a
 {
   "scan_interval_sec": 1,
   "log_path": "/var/log/loki-protection.log",
+  "log_append_only": false,                     // opt-in。trueでログファイルにchattr +aを付与(削除・改ざん防止)
   "network": {
     "enabled": true,
     "whitelist_ips": ["203.0.113.10"],       // 許可するターゲット/管理IP（単一IPまたはCIDR）
@@ -189,7 +206,8 @@ Loki Protection はプロセスを kill/quarantine しません（検知して a
     "enabled": true,
     "watch_paths": ["/etc/passwd", "/etc/shadow", "/root/.ssh"],
     "protection_mode": "off",                   // opt-in。"immutable"|"restore"（副作用はREADME参照）
-    "ignore_paths": []                          // ai-edrの隔離先等、除外するパス（前方一致）
+    "ignore_paths": [],                         // ai-edrの隔離先等、除外するパス（前方一致）
+    "watch_config_file": true                   // opt-out。config.json自体も改ざん検知対象に含める
   },
   "process": {
     "enabled": true,
