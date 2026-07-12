@@ -152,7 +152,13 @@ scripts/install.sh, uninstall.sh
 tests/                 単体テスト（pytest）
 ```
 
-## 9. テスト
+## 9. 今後の強化計画（ロードマップ）
+
+本ツールは現状「検知・事後対応型」です。予防型へ近づけ多層防御を強化していくための
+実装ロードマップを [docs/ROADMAP.md](docs/ROADMAP.md) にまとめています
+（出口/リバースシェル対策、default-deny、Loki Hearing (ai-edr) との役割分担・連携など）。
+
+## 10. テスト
 
 ```bash
 python3 -m pip install -e .
