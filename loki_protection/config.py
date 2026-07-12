@@ -30,6 +30,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "protect_active_ssh_sessions_on_start": True,
         # 同一IPへの再遮断・再アラートを抑制するクールダウン秒数
         "block_cooldown_sec": 300,
+        # 出口（egress/outbound）監視: リバースシェル・C2ビーコンは外向き接続で成立するため、
+        # inbound とは別に確立済みのoutbound接続（自ホストがリッスンしていないローカルポート発）を監視する
+        "egress": {
+            "enabled": True,
+            # 出口通信を許可する宛先IP（単一IPまたはCIDR表記）。trusted_networks/whitelist_ipsに加えて評価される
+            "whitelist_ips": [],
+            # 未許可宛先へのoutbound接続をUFWで自動遮断するか。
+            # pentest中の正当な外向き通信（Metasploit handler等）を誤って止めないよう既定はfalse（検知のみ）
+            "auto_block": False,
+        },
     },
     "integrity": {
         "enabled": True,

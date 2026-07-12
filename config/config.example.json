@@ -14,7 +14,12 @@
     "monitored_ports_exclude": [22],
     "auto_block": true,
     "protect_active_ssh_sessions_on_start": true,
-    "block_cooldown_sec": 300
+    "block_cooldown_sec": 300,
+    "egress": {
+      "enabled": true,
+      "whitelist_ips": [],
+      "auto_block": false
+    }
   },
   "integrity": {
     "enabled": true,

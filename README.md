@@ -11,8 +11,9 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 ### モジュールA: ネットワーク監視とアクティブ防御
 - 毎秒 `psutil` でリスニングポートを監視し、新規に開いたポートを検知（低重要度アラート）
 - Kali に対して外部から接続（Inbound / ESTABLISHED）してきた IP を検知し、`config.json` のホワイトリスト・信頼ネットワーク以外であれば **UFW で即座に自動遮断**
+- **出口（egress / outbound）監視**: 自ホストがリッスンしていないローカルポートから確立された ESTABLISHED 接続（＝自ホストから外部への発信）を検知し、宛先IPが `network.egress.whitelist_ips` / `trusted_networks` に含まれなければ **Critical アラート**を発報（リバースシェル・C2ビーコンの検知）。誤検知で自分の pentest 通信を止めないよう、既定では検知のみで自動遮断はしない（`network.egress.auto_block` で有効化可能）
 - 起動時点で確立済みの SSH セッション元 IP は自動的に保護対象に追加し、デーモン自身の起動によって管理者がロックアウトされることを防止
-- 同一 IP への繰り返しの遮断・通知はクールダウン（既定300秒）で抑制
+- 同一 IP への繰り返しの遮断・通知はクールダウン（既定300秒）で抑制（inbound と egress は別クールダウンで管理）
 
 ### モジュールB: ファイル整合性・特権プロセス監視
 - `watchdog` (inotify) により `/etc/passwd`, `/etc/shadow`, `/root/.ssh/` 以下の**内容変更**（作成・変更・削除・移動）をリアルタイム検知
@@ -71,6 +72,7 @@ sudo bash scripts/uninstall.sh
   ```
 
 - 自動遮断そのものを無効化したい場合は `config.json` の `network.auto_block` を `false` にしてください（検知・通知・ログ記録は継続されます）。
+- **egress（出口）監視は既定で検知のみ**（`network.egress.auto_block: false`）です。Metasploit handler など、pentest 中の正当な外向き通信への接続先はあらかじめ `network.egress.whitelist_ips` に追加しておくとアラートが抑制されます。自動遮断を有効化する場合は誤検知の影響（自分の外向き通信が止まる可能性）を理解した上で `network.egress.auto_block: true` にしてください。
 - `--dry-run` オプションを使うと、UFWコマンドを実際には実行せずログにのみ記録する動作確認ができます。
 
   ```bash
@@ -90,7 +92,12 @@ sudo bash scripts/uninstall.sh
     "monitored_ports_exclude": [22],          // 新規ポート監視から除外するポート
     "auto_block": true,                        // UFWによる自動遮断の有効/無効
     "protect_active_ssh_sessions_on_start": true,
-    "block_cooldown_sec": 300
+    "block_cooldown_sec": 300,
+    "egress": {
+      "enabled": true,                          // 出口(egress/outbound)監視の有効/無効
+      "whitelist_ips": [],                      // 出口通信を許可する宛先（単一IPまたはCIDR）
+      "auto_block": false                        // 未許可宛先への自動遮断（既定false=検知のみ）
+    }
   },
   "integrity": {
     "enabled": true,

@@ -27,6 +27,7 @@ def _make_monitor(**network_overrides):
             "auto_block": True,
             "protect_active_ssh_sessions_on_start": False,
             "block_cooldown_sec": 300,
+            "egress": {"enabled": True, "whitelist_ips": [], "auto_block": False},
             **network_overrides,
         },
     }
@@ -165,6 +166,114 @@ class NetworkMonitorScanTest(unittest.TestCase):
         firewall.block_ip.assert_not_called()
         alert_manager.alert.assert_called_once()
         self.assertFalse(alert_manager.alert.call_args.kwargs["details"]["blocked"])
+
+
+class NetworkMonitorEgressTest(unittest.TestCase):
+    def test_outbound_connection_to_unknown_ip_alerts_critical(self):
+        monitor, alert_manager, firewall = _make_monitor()
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline
+
+        # ローカルポート 54321 は listen していないため outbound (egress) として分類される
+        outbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("10.0.0.5", 54321),
+            raddr=_addr("198.51.100.50", 4444),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[outbound]):
+            with patch.object(NetworkMonitor, "_safe_proc_name", return_value="bash"):
+                monitor._scan()
+
+        alert_manager.alert.assert_called_once()
+        kwargs = alert_manager.alert.call_args.kwargs
+        self.assertEqual(kwargs["event_type"], "unknown_outbound_connection")
+        self.assertEqual(kwargs["severity"], "critical")
+        # egress の auto_block は既定 false なので検知のみで遮断は呼ばれない
+        firewall.block_ip.assert_not_called()
+        self.assertFalse(kwargs["details"]["blocked"])
+
+    def test_outbound_connection_to_whitelisted_ip_does_not_alert(self):
+        monitor, alert_manager, firewall = _make_monitor(egress={"whitelist_ips": ["198.51.100.50"]})
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline
+
+        outbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("10.0.0.5", 54321),
+            raddr=_addr("198.51.100.50", 4444),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[outbound]):
+            monitor._scan()
+
+        alert_manager.alert.assert_not_called()
+        firewall.block_ip.assert_not_called()
+
+    def test_outbound_connection_to_trusted_network_does_not_alert(self):
+        monitor, alert_manager, firewall = _make_monitor()
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline
+
+        outbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("127.0.0.1", 54321),
+            raddr=_addr("127.0.0.1", 8080),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[outbound]):
+            monitor._scan()
+
+        alert_manager.alert.assert_not_called()
+
+    def test_outbound_connection_auto_block_when_enabled(self):
+        monitor, alert_manager, firewall = _make_monitor(egress={"auto_block": True})
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline
+
+        outbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("10.0.0.5", 54321),
+            raddr=_addr("198.51.100.50", 4444),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[outbound]):
+            monitor._scan()
+
+        firewall.block_ip.assert_called_once_with("198.51.100.50", comment="loki-protection:egress-auto-block")
+        self.assertTrue(alert_manager.alert.call_args.kwargs["details"]["blocked"])
+
+    def test_egress_disabled_suppresses_outbound_alert(self):
+        monitor, alert_manager, firewall = _make_monitor(egress={"enabled": False})
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline
+
+        outbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("10.0.0.5", 54321),
+            raddr=_addr("198.51.100.50", 4444),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[outbound]):
+            monitor._scan()
+
+        alert_manager.alert.assert_not_called()
+        firewall.block_ip.assert_not_called()
+
+    def test_inbound_and_outbound_still_distinguished_by_listen_state(self):
+        # 既存の inbound 挙動が outbound 分類の追加で壊れていないことの回帰確認
+        monitor, alert_manager, firewall = _make_monitor()
+        listen = _conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 4444))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen]):
+            monitor._scan()  # baseline
+
+        inbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("0.0.0.0", 4444),
+            raddr=_addr("198.51.100.1", 55555),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen, inbound]):
+            with patch.object(NetworkMonitor, "_safe_proc_name", return_value="nc"):
+                monitor._scan()
+
+        alert_manager.alert.assert_called_once()
+        kwargs = alert_manager.alert.call_args.kwargs
+        self.assertEqual(kwargs["event_type"], "unknown_inbound_connection")
 
 
 if __name__ == "__main__":

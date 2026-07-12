@@ -49,6 +49,14 @@ class NetworkMonitor(threading.Thread):
         self._baseline_done = False
         self._psutil_warned = False
 
+        egress_cfg = self._cfg.get("egress", {})
+        self._egress_enabled = egress_cfg.get("enabled", True)
+        self._egress_whitelist_networks: list[_IpOrNetwork] = self._build_networks(
+            list(egress_cfg.get("whitelist_ips", []))
+        )
+        self._egress_auto_block = egress_cfg.get("auto_block", False)
+        self._egress_last_action_time: dict[str, float] = {}
+
     @staticmethod
     def _build_networks(entries: list[str]) -> list[_IpOrNetwork]:
         networks: list[_IpOrNetwork] = []
@@ -67,6 +75,16 @@ class NetworkMonitor(threading.Thread):
         except ValueError:
             return False
         return any(addr in net for net in self._trusted_networks)
+
+    def _is_egress_trusted(self, ip: str) -> bool:
+        # trusted_networks/whitelist_ips（inbound用）に加え、egress専用のwhitelist_ipsも許可対象とする
+        if self._is_trusted(ip):
+            return True
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        return any(addr in net for net in self._egress_whitelist_networks)
 
     def _protect_active_ssh_sessions(self) -> None:
         if not self._cfg.get("protect_active_ssh_sessions_on_start", True):
@@ -129,7 +147,8 @@ class NetworkMonitor(threading.Thread):
         new_established = current_established - self._handled_established
         for raddr_ip, raddr_port, laddr_port in new_established:
             if laddr_port not in current_listen_ports and laddr_port not in self._prev_listen_ports:
-                # 自ホストが接続を待ち受けているポートでなければ Inbound ではなく Outbound とみなす
+                # 自ホストが接続を待ち受けているポートでなければ Inbound ではなく Outbound (egress) とみなす
+                self._on_outbound_connection(raddr_ip, raddr_port, laddr_port, conns)
                 continue
             self._on_inbound_connection(raddr_ip, raddr_port, laddr_port, conns)
         # 消えた接続はメモリ節約のため追跡対象から外す
@@ -202,6 +221,62 @@ class NetworkMonitor(threading.Thread):
                 "process": proc_name,
                 "blocked": blocked,
                 "auto_block_enabled": self._auto_block,
+            },
+        )
+
+    def _on_outbound_connection(self, ip: str, remote_port: int, local_port: int, conns: list) -> None:
+        if not self._egress_enabled:
+            return
+        if self._is_egress_trusted(ip):
+            return
+
+        now = time.monotonic()
+        last = self._egress_last_action_time.get(ip)
+        if last is not None and (now - last) < self._block_cooldown:
+            return
+        self._egress_last_action_time[ip] = now
+
+        pid = None
+        proc_name = "unknown"
+        for c in conns:
+            if c.status == psutil.CONN_ESTABLISHED and c.laddr and c.laddr.port == local_port and c.raddr and c.raddr.ip == ip:
+                pid = c.pid
+                proc_name = self._safe_proc_name(c.pid)
+                break
+
+        blocked = False
+        block_error = None
+        if self._egress_auto_block:
+            try:
+                blocked = self._firewall.block_ip(ip, comment="loki-protection:egress-auto-block")
+            except FirewallError as exc:
+                block_error = str(exc)
+
+        if blocked:
+            title = "🚨 出口(egress)通信を遮断"
+            message = f"未許可の宛先 {ip}:{remote_port} への外向き接続を遮断しました（リバースシェル/C2の可能性）"
+        elif self._egress_auto_block:
+            title = "🚨 出口(egress)通信を検知（遮断失敗）"
+            message = f"未許可の宛先 {ip}:{remote_port} への外向き接続を検知しましたが遮断に失敗しました" + (
+                f" ({block_error})" if block_error else ""
+            )
+        else:
+            title = "🚨 出口(egress)通信を検知"
+            message = f"未許可の宛先 {ip}:{remote_port} への外向き接続を検知しました（リバースシェル/C2の可能性、自動遮断は無効です）"
+
+        self._alert.alert(
+            event_type="unknown_outbound_connection",
+            severity="critical",
+            title=title,
+            message=message,
+            details={
+                "remote_ip": ip,
+                "remote_port": remote_port,
+                "local_port": local_port,
+                "pid": pid,
+                "process": proc_name,
+                "blocked": blocked,
+                "auto_block_enabled": self._egress_auto_block,
             },
         )
 
