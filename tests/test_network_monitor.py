@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import psutil
 
+from loki_protection.conntrack_backend import ConntrackEventSource
 from loki_protection.network_monitor import NetworkMonitor
 
 
@@ -28,6 +29,8 @@ def _make_monitor(**network_overrides):
             "protect_active_ssh_sessions_on_start": False,
             "block_cooldown_sec": 300,
             "egress": {"enabled": True, "whitelist_ips": [], "auto_block": False},
+            # テストでは実環境のconntrack有無に左右されないよう明示的にpsutilポーリングへ固定する
+            "backend": "psutil",
             **network_overrides,
         },
     }
@@ -274,6 +277,98 @@ class NetworkMonitorEgressTest(unittest.TestCase):
         alert_manager.alert.assert_called_once()
         kwargs = alert_manager.alert.call_args.kwargs
         self.assertEqual(kwargs["event_type"], "unknown_inbound_connection")
+
+
+class NetworkMonitorConntrackBackendTest(unittest.TestCase):
+    def test_backend_auto_falls_back_to_psutil_when_conntrack_unavailable(self):
+        with patch("loki_protection.conntrack_backend.shutil.which", return_value=None):
+            monitor, alert_manager, firewall = _make_monitor(backend="auto")
+        self.assertIsNone(monitor._conntrack_source)
+
+        # フォールバック後も通常のpsutilポーリング経路が正しく動作すること（回帰確認）
+        listen = _conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 4444))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen]):
+            monitor._scan()  # baseline
+
+        inbound = _conn(psutil.CONN_ESTABLISHED, laddr=_addr("0.0.0.0", 4444), raddr=_addr("198.51.100.1", 55555))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen, inbound]):
+            with patch.object(NetworkMonitor, "_safe_proc_name", return_value="nc"):
+                monitor._scan()
+
+        alert_manager.alert.assert_called_once()
+        self.assertEqual(alert_manager.alert.call_args.kwargs["event_type"], "unknown_inbound_connection")
+
+    def test_backend_conntrack_mode_warns_and_falls_back_when_missing(self):
+        logger = MagicMock()
+        with patch("loki_protection.conntrack_backend.shutil.which", return_value=None):
+            config = {
+                "scan_interval_sec": 1,
+                "network": {
+                    "enabled": True,
+                    "whitelist_ips": [],
+                    "trusted_networks": ["127.0.0.0/8"],
+                    "monitored_ports_exclude": [22],
+                    "auto_block": True,
+                    "protect_active_ssh_sessions_on_start": False,
+                    "block_cooldown_sec": 300,
+                    "egress": {"enabled": True, "whitelist_ips": [], "auto_block": False},
+                    "backend": "conntrack",
+                },
+            }
+            monitor = NetworkMonitor(config, MagicMock(), MagicMock(), threading.Event(), logger=logger)
+        self.assertIsNone(monitor._conntrack_source)
+        logger.warning.assert_called_once()
+
+    def test_scan_uses_conntrack_source_for_established_when_active(self):
+        # conntrackイベントバックエンドを注入し、psutilの1秒ポーリングでは見えない
+        # （スナップショット時に既に閉じている想定の）短命な接続でもESTABLISHEDとして
+        # 拾えることを確認する
+        monitor, alert_manager, firewall = _make_monitor()
+        source = ConntrackEventSource(conntrack_path="/usr/sbin/conntrack")
+        source._local_ips = {"10.0.0.5"}
+        monitor._conntrack_source = source
+
+        listen = _conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 4444))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen]):
+            monitor._scan()  # baseline: ポート4444はリッスン中として記録、conntrackのsnapshot()も空
+
+        source.handle_line(
+            "[NEW] tcp 6 120 ESTABLISHED src=198.51.100.9 dst=10.0.0.5 sport=55555 dport=4444 "
+            "[UNREPLIED] src=10.0.0.5 dst=198.51.100.9 sport=4444 dport=55555"
+        )
+
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen]):
+            monitor._scan()
+
+        alert_manager.alert.assert_called_once()
+        kwargs = alert_manager.alert.call_args.kwargs
+        self.assertEqual(kwargs["event_type"], "unknown_inbound_connection")
+        self.assertEqual(kwargs["details"]["remote_ip"], "198.51.100.9")
+
+    def test_dead_conntrack_stream_does_not_blind_psutil_detection(self):
+        # conntrackプロセスの起動(Popen)自体は成功しても、権限不足等で実際には
+        # イベントを一切流せていない（snapshot()が常に空）ケースの回帰テスト。
+        # このとき psutil 由来の inbound 検知（既存の中核機能）が死んではならない。
+        monitor, alert_manager, firewall = _make_monitor()
+        dead_source = ConntrackEventSource(conntrack_path="/usr/sbin/conntrack")
+        monitor._conntrack_source = dead_source  # snapshot() は常に [] のまま
+
+        listen = _conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 4444))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen]):
+            monitor._scan()  # baseline
+
+        inbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("0.0.0.0", 4444),
+            raddr=_addr("198.51.100.1", 55555),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen, inbound]):
+            with patch.object(NetworkMonitor, "_safe_proc_name", return_value="nc"):
+                monitor._scan()
+
+        alert_manager.alert.assert_called_once()
+        self.assertEqual(alert_manager.alert.call_args.kwargs["event_type"], "unknown_inbound_connection")
+        firewall.block_ip.assert_called_once_with("198.51.100.1", comment="loki-protection:auto-block")
 
 
 if __name__ == "__main__":

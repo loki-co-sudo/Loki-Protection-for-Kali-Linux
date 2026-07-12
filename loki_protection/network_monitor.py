@@ -11,6 +11,7 @@ from typing import Any, Union
 import psutil
 
 from .alerting import AlertManager
+from .conntrack_backend import ConntrackEventSource
 from .firewall import FirewallController, FirewallError
 
 # NOTE: `X | Y` はモジュール読み込み時に評価されるため Python 3.10+ が必要になる。
@@ -56,6 +57,17 @@ class NetworkMonitor(threading.Thread):
         )
         self._egress_auto_block = egress_cfg.get("auto_block", False)
         self._egress_last_action_time: dict[str, float] = {}
+
+        self._backend_mode = self._cfg.get("backend", "auto")  # "auto" | "psutil" | "conntrack"
+        self._conntrack_source: ConntrackEventSource | None = None
+        if self._backend_mode in ("auto", "conntrack"):
+            candidate = ConntrackEventSource(logger=self._logger)
+            if candidate.is_available():
+                self._conntrack_source = candidate
+            elif self._backend_mode == "conntrack" and self._logger:
+                self._logger.warning(
+                    "conntrackコマンドが見つからないため、psutilポーリングにフォールバックします。"
+                )
 
     @staticmethod
     def _build_networks(entries: list[str]) -> list[_IpOrNetwork]:
@@ -103,32 +115,50 @@ class NetworkMonitor(threading.Thread):
 
     def run(self) -> None:
         self._protect_active_ssh_sessions()
-        while not self._stop_event.is_set():
-            try:
-                self._scan()
-            except (psutil.AccessDenied, PermissionError):
-                if not self._psutil_warned:
-                    self._psutil_warned = True
+        if self._conntrack_source is not None and not self._conntrack_source.start():
+            # 起動失敗（権限不足・起動直後のプロセス生成エラー等）時はpsutilポーリングにフォールバック
+            self._conntrack_source = None
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    self._scan()
+                except (psutil.AccessDenied, PermissionError):
+                    if not self._psutil_warned:
+                        self._psutil_warned = True
+                        if self._logger:
+                            self._logger.warning(
+                                "ネットワーク接続情報の取得に必要な権限がありません。root権限で実行してください。"
+                            )
+                except Exception as exc:  # 監視ループはどんな例外でも継続する
                     if self._logger:
-                        self._logger.warning(
-                            "ネットワーク接続情報の取得に必要な権限がありません。root権限で実行してください。"
-                        )
-            except Exception as exc:  # 監視ループはどんな例外でも継続する
-                if self._logger:
-                    self._logger.warning(f"NetworkMonitor でエラーが発生しましたが継続します: {exc}")
-            self._stop_event.wait(self._interval)
+                        self._logger.warning(f"NetworkMonitor でエラーが発生しましたが継続します: {exc}")
+                self._stop_event.wait(self._interval)
+        finally:
+            if self._conntrack_source is not None:
+                self._conntrack_source.stop()
 
     def _scan(self) -> None:
         conns = psutil.net_connections(kind="inet")
 
         current_listen_ports: set[int] = set()
-        current_established: set[tuple[str, int, int]] = set()
-
         for conn in conns:
             if conn.status == psutil.CONN_LISTEN and conn.laddr:
                 current_listen_ports.add(conn.laddr.port)
-            elif conn.status == psutil.CONN_ESTABLISHED and conn.laddr and conn.raddr:
-                current_established.add((conn.raddr.ip, conn.raddr.port, conn.laddr.port))
+
+        established_conns = [c for c in conns if c.status == psutil.CONN_ESTABLISHED and c.laddr and c.raddr]
+        current_established: set[tuple[str, int, int]] = {
+            (c.raddr.ip, c.raddr.port, c.laddr.port) for c in established_conns
+        }
+        if self._conntrack_source is not None:
+            # conntrackイベントバックエンドはpsutilのスナップショットを置き換えるのではなく
+            # 「加算」する。conntrackプロセスが権限不足等で実際にはイベントを流せていない
+            # 場合でも（-E起動自体は成功しうる）、psutilを検知の下限として必ず維持することで
+            # ESTABLISHED接続を一切検知できなくなる事態（inbound自動遮断の無効化）を防ぐ。
+            # 接続してすぐ閉じる短命な接続は、conntrackのイベント購読が正しく機能していれば
+            # ここに加算分として現れる。
+            current_established |= {
+                (c.raddr.ip, c.raddr.port, c.laddr.port) for c in self._conntrack_source.snapshot()
+            }
 
         if not self._baseline_done:
             # 起動直後に既に開いているポート/接続は正常な既存状態として扱い、通知しない

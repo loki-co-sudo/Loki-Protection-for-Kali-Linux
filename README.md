@@ -12,6 +12,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 - 毎秒 `psutil` でリスニングポートを監視し、新規に開いたポートを検知（低重要度アラート）
 - Kali に対して外部から接続（Inbound / ESTABLISHED）してきた IP を検知し、`config.json` のホワイトリスト・信頼ネットワーク以外であれば **UFW で即座に自動遮断**
 - **出口（egress / outbound）監視**: 自ホストがリッスンしていないローカルポートから確立された ESTABLISHED 接続（＝自ホストから外部への発信）を検知し、宛先IPが `network.egress.whitelist_ips` / `trusted_networks` に含まれなければ **Critical アラート**を発報（リバースシェル・C2ビーコンの検知）。誤検知で自分の pentest 通信を止めないよう、既定では検知のみで自動遮断はしない（`network.egress.auto_block` で有効化可能）
+- **ESTABLISHED接続の検出バックエンド（`network.backend`, 既定 `auto`）**: `conntrack` コマンドが利用可能な環境では `conntrack -E` のイベントストリームを自動的に購読し、psutilの毎秒ポーリングでは取りこぼす「接続してすぐ閉じる短命な接続」も検知できるようにする。`conntrack` が無い環境では自動的に従来の psutil ポーリングにフォールバックする（LISTENポートの検出は常にpsutilが担当）
 - 起動時点で確立済みの SSH セッション元 IP は自動的に保護対象に追加し、デーモン自身の起動によって管理者がロックアウトされることを防止
 - 同一 IP への繰り返しの遮断・通知はクールダウン（既定300秒）で抑制（inbound と egress は別クールダウンで管理）
 
@@ -93,6 +94,7 @@ sudo bash scripts/uninstall.sh
     "auto_block": true,                        // UFWによる自動遮断の有効/無効
     "protect_active_ssh_sessions_on_start": true,
     "block_cooldown_sec": 300,
+    "backend": "auto",                          // ESTABLISHED検出: "auto"|"psutil"|"conntrack"
     "egress": {
       "enabled": true,                          // 出口(egress/outbound)監視の有効/無効
       "whitelist_ips": [],                      // 出口通信を許可する宛先（単一IPまたはCIDR）
@@ -150,7 +152,8 @@ loki_protection/
   logging_utils.py     JSON構造化ログ
   alerting.py          デスクトップ通知 + ログ出力
   firewall.py          UFW連携コントローラ
-  network_monitor.py   モジュールA: ポート監視・自動遮断
+  network_monitor.py   モジュールA: ポート監視・inbound/egress検知・自動遮断
+  conntrack_backend.py モジュールA: conntrackイベント購読バックエンド（任意・自動フォールバック）
   integrity_monitor.py モジュールB-1: ファイル整合性監視
   process_monitor.py   モジュールB-2: root権限プロセス監査
 config/config.example.json  設定ファイルのテンプレート

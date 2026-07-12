@@ -15,6 +15,7 @@
     "auto_block": true,
     "protect_active_ssh_sessions_on_start": true,
     "block_cooldown_sec": 300,
+    "backend": "auto",
     "egress": {
       "enabled": true,
       "whitelist_ips": [],

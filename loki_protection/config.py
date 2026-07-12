@@ -30,6 +30,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "protect_active_ssh_sessions_on_start": True,
         # 同一IPへの再遮断・再アラートを抑制するクールダウン秒数
         "block_cooldown_sec": 300,
+        # ESTABLISHED接続の検出バックエンド: "auto"(既定)はconntrackコマンドが
+        # 利用可能なら自動的にイベント購読を使い、無ければpsutilの毎秒ポーリングに
+        # フォールバックする。"psutil"で強制的にポーリングのみ、"conntrack"で
+        # 強制的にイベント購読を試み、それでも使えなければ同様にフォールバックする。
+        "backend": "auto",
         # 出口（egress/outbound）監視: リバースシェル・C2ビーコンは外向き接続で成立するため、
         # inbound とは別に確立済みのoutbound接続（自ホストがリッスンしていないローカルポート発）を監視する
         "egress": {
