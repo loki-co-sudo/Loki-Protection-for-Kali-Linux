@@ -12,6 +12,28 @@ from typing import Any
 LOGGER_NAME = "loki_protection"
 
 
+class _JsonLinesFormatter(logging.Formatter):
+    """ログファイルを純粋な JSON Lines に保つためのフォーマッタ。
+
+    log_event() 経由の検知イベントは既に JSON 文字列なのでそのまま出力し、
+    それ以外の運用ログ（起動メッセージ・権限警告など）も JSON オブジェクトに
+    包んで出力する。これによりファイルの全行が JSON として parse 可能になる。
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        if getattr(record, "loki_json", False):
+            return record.getMessage()
+        return json.dumps(
+            {
+                "timestamp": _now_iso(),
+                "event_type": "operational",
+                "severity": record.levelname.lower(),
+                "details": {"message": record.getMessage()},
+            },
+            ensure_ascii=False,
+        )
+
+
 def setup_event_logger(log_path: str) -> logging.Logger:
     """検知・遮断イベントを JSON Lines 形式で書き出す専用ロガーを構築する。
 
@@ -43,9 +65,11 @@ def setup_event_logger(log_path: str) -> logging.Logger:
             fallback_path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
         )
 
-    handler.setFormatter(logging.Formatter("%(message)s"))
+    # ファイルは JSON Lines を厳守（運用ログも JSON に包む）。
+    handler.setFormatter(_JsonLinesFormatter())
     logger.addHandler(handler)
 
+    # 標準出力はフォアグラウンド実行時の人間可読性を優先し、素のメッセージを出す。
     stream_handler = logging.StreamHandler(sys.stdout)
     stream_handler.setFormatter(logging.Formatter("%(message)s"))
     logger.addHandler(stream_handler)
@@ -62,7 +86,8 @@ def log_event(logger: logging.Logger, event_type: str, severity: str, details: d
         "details": details,
     }
     try:
-        logger.info(json.dumps(record, ensure_ascii=False))
+        # loki_json=True で「この行は既に JSON 済み」とフォーマッタに伝える。
+        logger.info(json.dumps(record, ensure_ascii=False), extra={"loki_json": True})
     except Exception:
         # ログ出力自体の失敗でデーモンを落とさない
         pass

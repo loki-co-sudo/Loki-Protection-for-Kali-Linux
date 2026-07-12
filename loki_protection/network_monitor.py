@@ -6,14 +6,16 @@ import ipaddress
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, Union
 
 import psutil
 
 from .alerting import AlertManager
 from .firewall import FirewallController, FirewallError
 
-_IpOrNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+# NOTE: `X | Y` はモジュール読み込み時に評価されるため Python 3.10+ が必要になる。
+# requires-python = ">=3.9" を満たすため、実行時評価される型エイリアスは Union で書く。
+_IpOrNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 
 
 class NetworkMonitor(threading.Thread):
