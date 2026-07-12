@@ -67,7 +67,9 @@ class LokiProtectionDaemon:
             )
         if self._config.get("integrity", {}).get("enabled", True):
             self._threads.append(
-                IntegrityMonitor(self._config, self._alert_manager, self._stop_event, self._logger)
+                IntegrityMonitor(
+                    self._config, self._alert_manager, self._stop_event, self._logger, dry_run=self._dry_run
+                )
             )
         if self._config.get("process", {}).get("enabled", True):
             self._threads.append(

@@ -26,6 +26,7 @@ import psutil
 
 _NEW_EVENT_RE = re.compile(r"^\s*\[NEW\]")
 _MAX_TRACKED = 4096
+_AUTODETECT = object()
 
 
 def parse_conntrack_line(line: str, local_ips: set[str]) -> Optional[tuple[str, str, int, int]]:
@@ -76,9 +77,11 @@ def parse_conntrack_line(line: str, local_ips: set[str]) -> Optional[tuple[str, 
 class ConntrackEventSource:
     """`conntrack -E` を購読し、ESTABLISHED接続の出現をイベント駆動で捕捉するバックエンド。"""
 
-    def __init__(self, logger: logging.Logger | None = None, conntrack_path: str | None = None) -> None:
+    def __init__(self, logger: logging.Logger | None = None, conntrack_path: str | None = _AUTODETECT) -> None:
         self._logger = logger
-        self._conntrack_path = conntrack_path if conntrack_path is not None else shutil.which("conntrack")
+        # conntrack_path省略時のみ自動検出する。明示的にNoneを渡した場合は
+        # 「conntrack利用不可」を強制するテスト用の経路として扱う。
+        self._conntrack_path = shutil.which("conntrack") if conntrack_path is _AUTODETECT else conntrack_path
         self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()

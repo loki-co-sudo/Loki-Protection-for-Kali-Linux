@@ -60,6 +60,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "integrity": {
         "enabled": True,
         "watch_paths": ["/etc/passwd", "/etc/shadow", "/root/.ssh"],
+        # T2-3: 変更の「検知」を「予防」に格上げするopt-inモード。既定"off"（検知のみ、従来通り）。
+        # "immutable": watch_pathsへchattr +iを付与し書き換え自体を弾く（停止時に必ず解除）。
+        #   /root/.ssh をimmutableにすると鍵の追加ができなくなる等の副作用があるためREADME必読。
+        # "restore": 変更検知時に起動時スナップショットから自動復元する（ファイル種別の対象のみ。
+        #   ディレクトリは検知のみ継続）。
+        "protection_mode": "off",
     },
     "process": {
         "enabled": True,

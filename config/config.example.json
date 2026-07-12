@@ -30,7 +30,8 @@
       "/etc/passwd",
       "/etc/shadow",
       "/root/.ssh"
-    ]
+    ],
+    "protection_mode": "off"
   },
   "process": {
     "enabled": true,

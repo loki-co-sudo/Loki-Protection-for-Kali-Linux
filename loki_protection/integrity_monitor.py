@@ -12,6 +12,7 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from .alerting import AlertManager
+from .file_protection import ImmutableProtector, RestoreSnapshotManager
 
 _EVENT_LABELS = {
     "created": "作成",
@@ -24,10 +25,16 @@ _EVENT_LABELS = {
 class _TargetPathHandler(FileSystemEventHandler):
     """監視ディレクトリ内のイベントのうち、実際の監視対象パスに一致するものだけ処理する。"""
 
-    def __init__(self, target_paths: set[str], alert_manager: AlertManager) -> None:
+    def __init__(
+        self,
+        target_paths: set[str],
+        alert_manager: AlertManager,
+        restore_manager: RestoreSnapshotManager | None = None,
+    ) -> None:
         super().__init__()
         self._targets = target_paths
         self._alert = alert_manager
+        self._restore_manager = restore_manager
 
     # 監視対象は「内容の変更」のみ。watchdog>=3 が発行する opened/closed_no_write 等の
     # 読み取りイベントまで拾うと、通常の `ls`/`sudo`/PAM 等によるUID解決だけで
@@ -63,13 +70,28 @@ class _TargetPathHandler(FileSystemEventHandler):
         return any(path.startswith(t.rstrip("/") + "/") for t in self._targets)
 
     def _report(self, event_type: str, path: str) -> None:
+        auto_restored: bool | None = None
+        if self._restore_manager is not None and self._restore_manager.is_tracked(path):
+            result = self._restore_manager.attempt_restore(path)
+            if not result.deviated:
+                # restore()自身の書き戻しによるecho、またはスナップショット対象外の
+                # 無関係な変更。二重アラートを防ぐため何もしない。
+                return
+            auto_restored = result.restored
+
         label = _EVENT_LABELS.get(event_type, event_type)
+        message = f"{path} に対する変更 ({label}) を検知しました"
+        if auto_restored is True:
+            message += "。起動時スナップショットから自動復元しました"
+        elif auto_restored is False:
+            message += "。自動復元を試みましたが失敗しました"
+
         self._alert.alert(
             event_type="file_integrity_change",
             severity="critical",
             title="🔒 重要ファイルの変更を検知",
-            message=f"{path} に対する変更 ({label}) を検知しました",
-            details={"path": path, "change_type": event_type},
+            message=message,
+            details={"path": path, "change_type": event_type, "auto_restored": auto_restored},
         )
 
 
@@ -82,6 +104,7 @@ class IntegrityMonitor(threading.Thread):
         alert_manager: AlertManager,
         stop_event: threading.Event,
         logger: logging.Logger | None = None,
+        dry_run: bool = False,
     ) -> None:
         super().__init__(name="IntegrityMonitor", daemon=True)
         self._cfg = config.get("integrity", {})
@@ -89,11 +112,26 @@ class IntegrityMonitor(threading.Thread):
         self._alert = alert_manager
         self._stop_event = stop_event
         self._logger = logger
+        self._dry_run = dry_run
         self._observer: Observer | None = None
+        # "off"(既定) | "immutable" | "restore"。T2-3参照。
+        self._protection_mode: str = self._cfg.get("protection_mode", "off")
+        self._immutable_protector: ImmutableProtector | None = None
 
     def run(self) -> None:
         target_set = set(self._watch_paths)
-        handler = _TargetPathHandler(target_set, self._alert)
+
+        restore_manager: RestoreSnapshotManager | None = None
+        if self._protection_mode == "restore":
+            restore_manager = RestoreSnapshotManager(self._watch_paths, logger=self._logger)
+            restore_manager.load_or_create_baselines()
+        elif self._protection_mode == "immutable":
+            self._immutable_protector = ImmutableProtector(
+                self._watch_paths, logger=self._logger, dry_run=self._dry_run
+            )
+            self._immutable_protector.apply()
+
+        handler = _TargetPathHandler(target_set, self._alert, restore_manager)
         observer = Observer()
 
         watched_dirs: set[str] = set()
@@ -118,18 +156,24 @@ class IntegrityMonitor(threading.Thread):
 
         self._observer = observer
         try:
-            observer.start()
-        except OSError as exc:
-            if self._logger:
-                self._logger.warning(f"ファイル監視オブザーバーを起動できません: {exc}")
-            return
+            try:
+                observer.start()
+            except OSError as exc:
+                if self._logger:
+                    self._logger.warning(f"ファイル監視オブザーバーを起動できません: {exc}")
+                return
 
-        try:
-            while not self._stop_event.is_set():
-                time.sleep(0.5)
-        except Exception as exc:
-            if self._logger:
-                self._logger.warning(f"IntegrityMonitor でエラーが発生しましたが継続します: {exc}")
+            try:
+                while not self._stop_event.is_set():
+                    time.sleep(0.5)
+            except Exception as exc:
+                if self._logger:
+                    self._logger.warning(f"IntegrityMonitor でエラーが発生しましたが継続します: {exc}")
+            finally:
+                observer.stop()
+                observer.join(timeout=5)
         finally:
-            observer.stop()
-            observer.join(timeout=5)
+            # observerの起動失敗も含め、immutable保護は必ず解除する
+            # （さもないとデーモンが動いていない間もchattr +iが残留し続けてしまう）
+            if self._immutable_protector is not None:
+                self._immutable_protector.remove()

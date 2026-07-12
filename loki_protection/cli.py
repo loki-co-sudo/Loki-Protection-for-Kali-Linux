@@ -58,6 +58,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="default_deny_inbound適用中の異常終了からの手動復旧（UFW設定をバックアップから復元）",
     )
 
+    sub.add_parser(
+        "unlock-files",
+        help="immutable保護(protection_mode: immutable)適用中の異常終了からの手動復旧（chattr -iを解除）",
+    )
+
     return parser
 
 
@@ -86,6 +91,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_uninstall_service(args)
         if args.command == "restore-firewall":
             return _cmd_restore_firewall(args)
+        if args.command == "unlock-files":
+            return _cmd_unlock_files(args)
     except ValueError as exc:
         print(f"エラー: {exc}", file=sys.stderr)
         return 1
@@ -256,6 +263,21 @@ def _cmd_restore_firewall(args: argparse.Namespace) -> int:
         print("default_deny_inbound のUFW設定をバックアップから復元しました。")
         return 0
     print("復元対象がありません（default_deny_inbound は未適用か、既に復元済みです）。")
+    return 1
+
+
+def _cmd_unlock_files(args: argparse.Namespace) -> int:
+    from .file_protection import ImmutableProtector
+
+    if os.geteuid() != 0:
+        print("root権限で実行してください（例: sudo loki-protection unlock-files）", file=sys.stderr)
+        return 1
+
+    protector = ImmutableProtector([])
+    if protector.remove():
+        print("immutable保護(chattr +i)を解除しました。")
+        return 0
+    print("解除対象がありません（protection_mode: immutable は未適用か、既に解除済みです）。")
     return 1
 
 

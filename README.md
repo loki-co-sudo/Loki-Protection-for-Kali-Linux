@@ -21,6 +21,10 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 ### モジュールB: ファイル整合性・特権プロセス監視
 - `watchdog` (inotify) により `/etc/passwd`, `/etc/shadow`, `/root/.ssh/` 以下の**内容変更**（作成・変更・削除・移動）をリアルタイム検知
   - 通常の読み取りアクセス（`ls`, `sudo`, PAM によるUID解決など）による誤検知は発生しません
+- **予防オプション（`integrity.protection_mode`, 既定 `"off"`, opt-in）**: 検知だけでなく変更そのものを防ぐ／即座に戻す2モードを提供
+  - `"immutable"`: 監視対象へ `chattr +i` を付与し書き換え自体を弾く（デーモン停止時に必ず解除）
+  - `"restore"`: 変更検知時に起動時スナップショットから自動復元する（ファイル種別の対象のみ。ディレクトリは検知のみ継続）
+  - 詳細と副作用の注意は「4. 安全に使うための注意事項」を参照
 - UID 0（root）で新規に起動したプロセスを毎秒監査し、`nc` / `bash` / `python3` などの不審なプロセス名を持つプロセスが root 権限で起動した場合に Critical アラート
 
 ### モジュールC: アラート・通知システム
@@ -109,6 +113,25 @@ T1-1のegress検知を「予防」に格上げする機能です。許可した�
 - 復元手順・`--dry-run`・`restore-firewall` による手動復旧は default-deny inbound と共通です（上記参照）。
 - 有効化するには `config.json` の `network.egress.default_deny_egress` を `true` にします。
 
+### integrity.protection_mode（`"off"`（既定）/ `"immutable"` / `"restore"`, opt-in）を使う場合
+
+`/etc/passwd` 等の重要ファイルへの変更を「検知」から「予防」に格上げする機能です。**`immutable` モードは正当な運用（鍵の追加やパスワード変更）まで一緒にブロックする副作用があるため、対象を絞って使ってください。**
+
+- **`"immutable"`**: `watch_paths` の各パスへ `chattr +i` を付与し、書き換え自体をカーネルレベルで拒否します。
+  - **`/root/.ssh` をディレクトリごと immutable にすると、新しい公開鍵の追加（`ssh-copy-id` 等）ができなくなります。** ディレクトリではなく特定ファイル（例: `/root/.ssh/authorized_keys` を明示的に `watch_paths` に追加）を対象にするなど、範囲を絞ることを推奨します。
+  - `/etc/passwd` / `/etc/shadow` を immutable にすると、`useradd` / `passwd` 等の正当な管理操作も失敗するようになります。運用上必要な変更を行う際は、事前にデーモンを停止するか `watch_paths` から一時的に除外してください。
+  - デーモン停止時（`systemctl stop` / `SIGTERM` / `SIGINT`）に**必ず `chattr -i` で解除**します。`SIGKILL` 等で解除が実行されなかった場合は、次のコマンドで手動復旧してください。
+
+    ```bash
+    sudo loki-protection unlock-files
+    ```
+
+- **`"restore"`**: 起動時に対象ファイルの内容をスナップショット（`/etc/loki-protection/integrity-backup/` にバックアップ、パーミッション `0600`）し、変更を検知するたびに自動でスナップショットの内容へ書き戻します。
+  - **`/etc/passwd` / `/etc/shadow` は既定の `watch_paths` に含まれているため、`restore` を有効化すると `useradd` / `passwd` 等の正当な管理操作による変更も区別なく自動的に元へ戻されます。** 運用上必要な変更を行う際は、事前にデーモンを停止するか、変更したいパスを一時的に `watch_paths` から除外してください。
+  - **ディレクトリは自動復元の対象外**です（`/root/.ssh` 等をディレクトリごと指定した場合、検知（アラート）は継続しますが自動復元は行われません。永続化対応は Loki Hearing (ai-edr) の役割）。個別ファイルを自動復元したい場合は、そのファイルパスを直接 `watch_paths` に追加してください。
+  - スナップショットはデーモン再起動をまたいで維持されます（改ざん後に再起動すると、その時点の内容を新たな「正解」として上書きしてしまうことを防ぐため）。ベースラインをリセットしたい場合は `/etc/loki-protection/integrity-backup/` を手動で削除してから再起動してください。
+- 有効化するには `config.json` の `integrity.protection_mode` を `"immutable"` または `"restore"` にします。
+
 ## 5. 設定ファイル (`/etc/loki-protection/config.json`)
 
 ```jsonc
@@ -134,7 +157,8 @@ T1-1のegress検知を「予防」に格上げする機能です。許可した�
   },
   "integrity": {
     "enabled": true,
-    "watch_paths": ["/etc/passwd", "/etc/shadow", "/root/.ssh"]
+    "watch_paths": ["/etc/passwd", "/etc/shadow", "/root/.ssh"],
+    "protection_mode": "off"                    // opt-in。"immutable"|"restore"（副作用はREADME参照）
   },
   "process": {
     "enabled": true,
@@ -166,7 +190,8 @@ sudo loki-protection whitelist list
 | `loki-protection whitelist add/remove/list <IP>` | ホワイトリスト管理 |
 | `loki-protection test-notify` | デスクトップ通知の動作確認 |
 | `loki-protection install-service` / `uninstall-service` | systemdサービスの登録/解除（要root） |
-| `loki-protection restore-firewall` | default-deny inbound適用中の異常終了からの手動復旧（要root） |
+| `loki-protection restore-firewall` | default-deny inbound/egress適用中の異常終了からの手動復旧（要root） |
+| `loki-protection unlock-files` | immutable保護適用中の異常終了からの手動復旧（要root） |
 
 ## 7. 非機能要件
 
@@ -188,6 +213,7 @@ loki_protection/
   conntrack_backend.py モジュールA: conntrackイベント購読バックエンド（任意・自動フォールバック）
   default_deny.py       モジュールA: default-deny inbound/egress適用（opt-in・dry-run・自動原状復帰）
   integrity_monitor.py モジュールB-1: ファイル整合性監視
+  file_protection.py    モジュールB-1: immutable/restore予防オプション（opt-in）
   process_monitor.py   モジュールB-2: root権限プロセス監査
 config/config.example.json  設定ファイルのテンプレート
 systemd/loki-protection.service
