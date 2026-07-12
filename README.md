@@ -10,9 +10,11 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 
 ### モジュールA: ネットワーク監視とアクティブ防御
 - 毎秒 `psutil` でリスニングポートを監視し、新規に開いたポートを検知（低重要度アラート）
-- Kali に対して外部から接続（Inbound / ESTABLISHED）してきた IP を検知し、`config.json` のホワイトリスト・信頼ネットワーク以外であれば **UFW で即座に自動遮断**
+- Kali に対して外部から接続（Inbound / ESTABLISHED）してきた IP を検知し、`config.json` のホワイトリスト・信頼ネットワーク以外であれば **UFW で即座に自動遮断**（UFWの仕様で既存ルールが0件だと `insert 1` による最優先ルール挿入が失敗するため、その場合は自動的に末尾追加の deny ルールへフォールバックする）
 - **出口（egress / outbound）監視**: 自ホストがリッスンしていないローカルポートから確立された ESTABLISHED 接続（＝自ホストから外部への発信）を検知し、宛先IPが `network.egress.whitelist_ips` / `trusted_networks` に含まれなければ **Critical アラート**を発報（リバースシェル・C2ビーコンの検知）。誤検知で自分の pentest 通信を止めないよう、既定では検知のみで自動遮断はしない（`network.egress.auto_block` で有効化可能）
 - **ESTABLISHED接続の検出バックエンド（`network.backend`, 既定 `auto`）**: `conntrack` コマンドが利用可能な環境では `conntrack -E` のイベントストリームを自動的に購読し、psutilの毎秒ポーリングでは取りこぼす「接続してすぐ閉じる短命な接続」も検知できるようにする。`conntrack` が無い環境では自動的に従来の psutil ポーリングにフォールバックする（LISTENポートの検出は常にpsutilが担当）
+  - conntrack由来の接続は、イベントに含まれる**確定した通信方向（inbound/outbound）**で分類する。「LISTEN中のポートかどうか」による推定だと、リッスンしていないポートへの inbound SYN（ポートスキャン等も conntrack の `[NEW]` イベントとして現れる）を outbound と誤分類し、「egress（リバースシェル）検知」の誤報や攻撃元IPへの誤った方向の遮断につながるため
+  - 自ホストのIP一覧は起動時だけでなく**約60秒ごとに再取得**する（VPN接続 (tun0) や DHCP 更新でIPが変わっても検知が素通りにならないようにするため）
 - 起動時点で確立済みの SSH セッション元 IP は自動的に保護対象に追加し、デーモン自身の起動によって管理者がロックアウトされることを防止
 - 同一 IP への繰り返しの遮断・通知はクールダウン（既定300秒）で抑制（inbound と egress は別クールダウンで管理）
 - **default-deny inbound（`network.default_deny_inbound`, 既定 `false`, opt-in）**: 有効化すると「検知してから遮断」ではなく「許可した送信元以外は最初から通さない」予防的なUFWベースラインを起動時に適用し、停止時に必ず原状復帰する。詳細と安全な使い方は「4. 安全に使うための注意事項」を参照
@@ -25,7 +27,8 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
   - `"immutable"`: 監視対象へ `chattr +i` を付与し書き換え自体を弾く（デーモン停止時に必ず解除）
   - `"restore"`: 変更検知時に起動時スナップショットから自動復元する（ファイル種別の対象のみ。ディレクトリは検知のみ継続）
   - 詳細と副作用の注意は「4. 安全に使うための注意事項」を参照
-- UID 0（root）で新規に起動したプロセスを毎秒監査し、`nc` / `bash` / `python3` などの不審なプロセス名を持つプロセスが root 権限で起動した場合に Critical アラート
+- root権限で新規に起動したプロセスを毎秒監査し、`nc` / `bash` / `python3` などの不審なプロセス名を持つプロセスが root 権限で起動した場合に Critical アラート
+  - 判定は real UID と effective UID の**どちらか**が 0 なら対象（real だけを見ると、suid バイナリ経由の昇格 ── real は一般ユーザーのまま effective だけ root ── を見逃すため）
 - **相互ホワイトリスト（`process.ignore_paths` / `ignore_cmdline_substrings`, `integrity.ignore_paths`）**: Loki Hearing (ai-edr) 等、同一ホストで併用する正当なroot権限ツールとの誤検知を抑制。詳細は「4. 安全に使うための注意事項」の「Loki Hearing (ai-edr) と併用する場合の推奨設定」を参照
 - **イベント連携アダプタ（`event_export`, 既定 `false`, opt-in）**: 検知イベントをai-edr等の外部ツールが取り込みやすいJSON Lines形式で別ファイルへ出力（Loki側の出力のみ完結。取り込み側の対応は連携先ツール次第）。詳細は「4. 安全に使うための注意事項」の「イベント連携アダプタ」を参照
 - **設定ファイル自体の改ざん検知（`integrity.watch_config_file`, 既定 `true`, opt-out）**: 実際に読み込まれた `config.json` 自体も自動的に整合性監視対象へ加え、想定外の変更を Critical 検知する（`watch_paths` への手動追加は不要）。`protection_mode` を `"restore"`/`"immutable"` にしていれば config.json 自体も予防対象になる（副作用の注意は「4. 安全に使うための注意事項」参照）
@@ -97,7 +100,8 @@ sudo bash scripts/uninstall.sh
 
 - **事前に `sudo ufw enable` でUFWを有効化しておいてください。** UFWが無効な環境では「適用しても実際には何も強制されない」ため、Loki Protectionは安全側に倒して適用そのものをスキップし、Critical ログを残します（保護されていると誤認する方が危険なため）。
 - 適用対象は `whitelist_ips` + `trusted_networks` + **起動時点でアクティブなSSHセッションの接続元IP** です。これらが1件も無い状態では、セルフロックアウト防止のため適用そのものを行いません。
-- 適用前に現在の UFW 設定ファイル（`/etc/ufw/user.rules` / `user6.rules` / `/etc/default/ufw` ── Debian/Kaliのufwパッケージでの標準的な配置。バックアップ方式のためファイル内容自体には依存しません）を `/etc/loki-protection/default-deny-backup/` へバックアップし、デーモン停止時（`systemctl stop` / `SIGTERM` / `SIGINT`）に**自動で原状復帰**します（復元に失敗した場合はバックアップとマーカーを保持し、次回の手動復旧に備えます）。
+- **IP/CIDRとして不正な設定エントリ（ホスト名や typo 等）は警告ログを残してスキップします**（デーモンは落ちません）。スキップの結果、許可対象が0件になった場合も上記と同じ理由で適用を中止します。
+- 適用前に現在の UFW 設定ファイル（`/etc/ufw/user.rules` / `user6.rules` / `/etc/default/ufw` ── Debian/Kaliのufwパッケージでの標準的な配置。バックアップ方式のためファイル内容自体には依存しません）を `/etc/loki-protection/default-deny-backup/` へバックアップし、デーモン停止時（`systemctl stop` / `SIGTERM` / `SIGINT`）に**自動で原状復帰**します（復元に失敗した場合はバックアップとマーカーを保持し、次回の手動復旧に備えます）。**バックアップ自体に失敗した場合は、原状復帰の手段を失わないよう default-deny の適用そのものを中止します**（警告ログを確認してください）。
 - `--dry-run` で実際にはUFWを変更せず、適用予定のコマンド一覧だけをログに出力して事前確認できます。
 - **デーモンが `SIGKILL` 等で異常終了した場合、自動復元(`stop()`)が走らず default-deny が適用されたまま残ることがあります。** その場合は次のコマンドで手動復旧してください。
 
@@ -291,7 +295,8 @@ sudo loki-protection whitelist list
   - `NoNewPrivileges=true`（root実行と両立: 既に持つroot権限は制限されず、setuidバイナリ経由の権限追加取得のみを禁止）
   - `ProtectSystem=full`（`/usr`, `/boot`, `/efi`, `/etc` を読み取り専用化）+ `ProtectHome=read-only`（`/home`, `/root`, `/run/user` を読み取り専用化）
   - `ReadWritePaths=/etc/loki-protection /etc/passwd /etc/shadow -/etc/ufw -/root/.ssh`（Loki Protection自身の設定・UFWルールファイル・既定の`protection_mode: immutable`対象への書き込みに必要な範囲のみ許可。`/etc/ufw`と`/root/.ssh`は`-`プレフィックスにより、ufw未インストールやSSH鍵未作成でパスが存在しない環境でも起動失敗にならないようにしています）
-  - `CapabilityBoundingSet`をUFW操作(`CAP_NET_ADMIN`/`CAP_NET_RAW`)・immutable制御(`CAP_LINUX_IMMUTABLE`)・保護ファイル読み取り(`CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH`)・プロセス監査(`CAP_SYS_PTRACE`)・`chattr`のUID非依存動作(`CAP_FOWNER`)に必要な最小限へ絞り込み
+  - `ReadWritePaths=-/run/user`（デスクトップ通知はログイン中ユーザーのD-Busソケット `/run/user/<uid>/bus` への接続を必要としますが、`ProtectHome=read-only` は `/run/user` も読み取り専用にし、読み取り専用マウント上のUNIXソケットへは接続自体が失敗するため、通知経路のためだけに個別に書き込み許可しています）
+  - `CapabilityBoundingSet`をUFW操作(`CAP_NET_ADMIN`/`CAP_NET_RAW`)・immutable制御(`CAP_LINUX_IMMUTABLE`)・保護ファイル読み取り(`CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH`)・プロセス監査(`CAP_SYS_PTRACE`)・`chattr`のUID非依存動作(`CAP_FOWNER`)・デスクトップ通知のUID切り替え(`CAP_SETUID`/`CAP_SETGID`/`CAP_AUDIT_WRITE` ── 通知は `sudo -u <ログインユーザー> notify-send` で実行するため、これらが無いと通知が全て静かに失敗します)に必要な最小限へ絞り込み
   - `ProtectKernelModules` / `ProtectKernelTunables` / `ProtectKernelLogs` / `ProtectControlGroups` / `RestrictSUIDSGID` / `LockPersonality` / `UMask=0077` を有効化（既知の副作用がほぼない標準的な追加ハードニング）
   - **`MemoryDenyWriteExecute` は既定でコメントアウトしています**（CPythonのネイティブ拡張と衝突する既知の報告があり、この開発環境では実機検証ができなかったため）。有効化する場合は必ず実機で動作確認してください。
   - **検証状況**: `systemd-analyze verify` によるユニットファイルの構文検証、および `systemd-analyze security --offline=true` による静的な露出度解析はこの開発環境で実施済みです（結果: `Overall exposure level: 6.3 MEDIUM` ── UFW操作・ファイル整合性監視・immutable制御に必要な権限を意図的に残しているため、最大限厳格な設定より露出度は高めですが、これは機能要件との明示的なトレードオフです）。**ただし、実際にsystemdサービスとして起動した状態での機能動作確認（inbound自動遮断・整合性監視・chattr・デスクトップ通知等）は、この開発環境にroot権限で稼働できる実機が無いためできていません。** 導入時は必ず以下の手順で実機検証してください。

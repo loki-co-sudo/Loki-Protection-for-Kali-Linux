@@ -18,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 from collections import OrderedDict
 from types import SimpleNamespace
 from typing import Optional
@@ -27,6 +28,9 @@ import psutil
 _NEW_EVENT_RE = re.compile(r"^\s*\[NEW\]")
 _MAX_TRACKED = 4096
 _AUTODETECT = object()
+# VPN(tun0)接続やDHCP更新で自ホストのIPは起動後にも変わるため、定期的に取り直す
+# （固定のままだと新IP発のトラフィックがsrc/dstどちらもローカル外と判定され全て素通りする）
+_LOCAL_IPS_REFRESH_SEC = 60.0
 
 
 def parse_conntrack_line(line: str, local_ips: set[str]) -> Optional[tuple[str, str, int, int]]:
@@ -88,6 +92,7 @@ class ConntrackEventSource:
         self._lock = threading.Lock()
         self._established: "OrderedDict[tuple[str, int, int], SimpleNamespace]" = OrderedDict()
         self._local_ips: set[str] = set()
+        self._local_ips_refreshed_at = 0.0
 
     def is_available(self) -> bool:
         return self._conntrack_path is not None
@@ -97,6 +102,7 @@ class ConntrackEventSource:
         if not self.is_available():
             return False
         self._local_ips = self._collect_local_ips()
+        self._local_ips_refreshed_at = time.monotonic()
         try:
             self._proc = subprocess.Popen(
                 [self._conntrack_path, "-E", "-p", "tcp"],
@@ -134,22 +140,38 @@ class ConntrackEventSource:
             return list(self._established.values())
 
     def handle_line(self, line: str) -> None:
+        self._maybe_refresh_local_ips()
         parsed = parse_conntrack_line(line, self._local_ips)
         if parsed is None:
             return
-        _direction, raddr_ip, raddr_port, laddr_port = parsed
+        direction, raddr_ip, raddr_port, laddr_port = parsed
         key = (raddr_ip, raddr_port, laddr_port)
+        # direction: conntrackイベントの最初のタプル（接続を開始した側）から確定した
+        # 方向。NetworkMonitor側の「LISTENポートかどうか」による推定は、リッスンして
+        # いないポートへのinbound SYN（ポートスキャン等）をoutboundと誤分類するため、
+        # conntrack由来の接続ではこちらを正として使う。
         conn = SimpleNamespace(
             status=psutil.CONN_ESTABLISHED,
             laddr=SimpleNamespace(ip="", port=laddr_port),
             raddr=SimpleNamespace(ip=raddr_ip, port=raddr_port),
             pid=None,
+            direction=direction,
         )
         with self._lock:
             self._established[key] = conn
             self._established.move_to_end(key)
             while len(self._established) > _MAX_TRACKED:
                 self._established.popitem(last=False)
+
+    def _maybe_refresh_local_ips(self) -> None:
+        # start()経由で稼働中のときのみ更新する（テスト等で_local_ipsを注入した場合は保持）
+        if self._proc is None:
+            return
+        now = time.monotonic()
+        if now - self._local_ips_refreshed_at < _LOCAL_IPS_REFRESH_SEC:
+            return
+        self._local_ips_refreshed_at = now
+        self._local_ips = self._collect_local_ips()
 
     def _collect_local_ips(self) -> set[str]:
         ips = {"127.0.0.1", "::1"}

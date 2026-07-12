@@ -21,6 +21,7 @@ inbound(T2-1)とegress(T2-2)は同じUFW設定ファイル（/etc/ufw/user.rules
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import shutil
@@ -30,7 +31,7 @@ from typing import Any
 
 import psutil
 
-from .firewall import FirewallController
+from .firewall import FirewallController, FirewallError
 
 _DEFAULT_BACKUP_DIR = Path("/etc/loki-protection/default-deny-backup")
 _DEFAULT_UFW_FILES = [
@@ -85,7 +86,7 @@ class DefaultDenyController:
                     ips.add(conn.raddr.ip)
         except (psutil.AccessDenied, PermissionError):
             pass
-        return ips
+        return self._filter_valid_networks(ips, "inbound許可リスト")
 
     def collect_egress_allow_ips(self) -> set[str]:
         """egress許可対象（egress.whitelist_ips・whitelist_ips・trusted_networks）。
@@ -96,7 +97,28 @@ class DefaultDenyController:
         ips.update(self._egress_cfg.get("whitelist_ips", []))
         ips.update(self._cfg.get("whitelist_ips", []))
         ips.update(self._cfg.get("trusted_networks", []))
-        return ips
+        return self._filter_valid_networks(ips, "egress許可リスト")
+
+    def _filter_valid_networks(self, entries: set[str], context: str) -> set[str]:
+        """IP/CIDRとして不正な設定エントリを警告付きでスキップする。
+
+        NetworkMonitor._build_networks() と同じく黙って除外する方針。ここで弾かずに
+        firewall.allow_from() へ渡すと FirewallError がデーモン起動処理まで伝播し、
+        systemdのRestart=alwaysによる再起動ループを引き起こす。
+        """
+        valid: set[str] = set()
+        for entry in entries:
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                if self._logger:
+                    self._logger.warning(
+                        f"{context} に不正なIP/CIDRエントリがあるため無視します: {entry!r}"
+                        "（許可したい場合はIPアドレスまたはCIDR表記で指定してください）"
+                    )
+                continue
+            valid.add(entry)
+        return valid
 
     def preview(self, inbound_ips: set[str] | None = None, egress_ips: set[str] | None = None) -> list[str]:
         """--dry-run 用: 適用予定のufwコマンド一覧を返す（実行しない）。"""
@@ -169,16 +191,31 @@ class DefaultDenyController:
                 )
             return True
 
-        self._backup_current_rules()
+        if not self._backup_current_rules():
+            # バックアップ無しで適用すると、失敗時・停止時に原状復帰できない
+            # （マーカーも書けない可能性が高く、default-denyが恒久残留する）ため中止する
+            if self._logger:
+                self._logger.warning(
+                    "UFW設定のバックアップに失敗したため、default-deny の適用を中止しました"
+                    "（原状復帰できなくなるのを防ぐため）。"
+                )
+            return False
+
         ok = True
-        if self._inbound_enabled:
-            for ip in sorted(inbound_ips):
-                ok = self._firewall.allow_from(ip, comment="loki-protection:default-deny-allow") and ok
-            ok = self._firewall.set_default_deny_incoming(True) and ok
-        if self._egress_enabled:
-            for ip in sorted(egress_ips):
-                ok = self._firewall.allow_out_to(ip, comment="loki-protection:default-deny-egress-allow") and ok
-            ok = self._firewall.set_default_deny_outgoing(True) and ok
+        try:
+            if self._inbound_enabled:
+                for ip in sorted(inbound_ips):
+                    ok = self._firewall.allow_from(ip, comment="loki-protection:default-deny-allow") and ok
+                ok = self._firewall.set_default_deny_incoming(True) and ok
+            if self._egress_enabled:
+                for ip in sorted(egress_ips):
+                    ok = self._firewall.allow_out_to(ip, comment="loki-protection:default-deny-egress-allow") and ok
+                ok = self._firewall.set_default_deny_outgoing(True) and ok
+        except FirewallError as exc:
+            # 許可対象は事前に検証済みだが、万一の例外でもデーモンを落とさずロールバックに回す
+            if self._logger:
+                self._logger.warning(f"default-deny のルール適用中にエラー: {exc}")
+            ok = False
 
         if not ok:
             if self._logger:
@@ -221,7 +258,7 @@ class DefaultDenyController:
     def _marker_path(self) -> Path:
         return self._backup_dir / _MARKER_FILENAME
 
-    def _backup_current_rules(self) -> None:
+    def _backup_current_rules(self) -> bool:
         try:
             self._backup_dir.mkdir(parents=True, exist_ok=True)
             for src in self._ufw_files:
@@ -230,6 +267,8 @@ class DefaultDenyController:
         except OSError as exc:
             if self._logger:
                 self._logger.warning(f"UFW設定のバックアップに失敗しました: {exc}")
+            return False
+        return True
 
     def _restore_backup(self) -> bool:
         try:

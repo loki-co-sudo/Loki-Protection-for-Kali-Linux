@@ -77,6 +77,16 @@ class ConntrackEventSourceTest(unittest.TestCase):
         self.assertEqual(conn.raddr.port, 55555)
         self.assertEqual(conn.laddr.port, 4444)
         self.assertIsNone(conn.pid)
+        # NetworkMonitor側でLISTENポート推定より優先して使う確定方向を持つこと
+        self.assertEqual(conn.direction, "inbound")
+
+    def test_handle_line_preserves_outbound_direction(self):
+        source = ConntrackEventSource(conntrack_path="/usr/sbin/conntrack")
+        source._local_ips = {"10.0.0.5"}
+        source.handle_line(
+            "[NEW] tcp 6 120 ESTABLISHED src=10.0.0.5 dst=198.51.100.50 sport=54321 dport=4444"
+        )
+        self.assertEqual(source.snapshot()[0].direction, "outbound")
 
     def test_handle_line_ignores_unrelated_lines(self):
         source = ConntrackEventSource(conntrack_path="/usr/sbin/conntrack")

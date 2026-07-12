@@ -53,7 +53,9 @@ class ProcessMonitor(threading.Thread):
             try:
                 info = proc.info
                 uids = info.get("uids")
-                if uids is None or uids.real != 0:
+                # real UIDだけを見るとsuidバイナリ経由の昇格（ruid=一般ユーザーのまま
+                # euid=0）を見逃すため、realとeffectiveのどちらかがrootなら監査対象とする
+                if uids is None or (uids.real != 0 and uids.effective != 0):
                     continue
                 pid = info["pid"]
                 current_root_pids.add(pid)

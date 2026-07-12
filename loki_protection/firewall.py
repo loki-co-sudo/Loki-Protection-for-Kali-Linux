@@ -36,7 +36,11 @@ class FirewallController:
         """
         validated = self._validate_ip(ip)
         cmd = self._build_cmd(["insert", "1", "deny", "from", validated, "to", "any", "comment", comment])
-        return self._run(cmd)
+        if self._run(cmd):
+            return True
+        # ufwは既存ルールが0件だと `insert 1` を "Invalid position" で拒否する
+        # （enable直後のルール未追加環境で自動遮断が全滅するのを防ぐフォールバック）
+        return self._run_append_fallback(["deny", "from", validated, "to", "any", "comment", comment])
 
     def unblock_ip(self, ip: str) -> bool:
         """指定IPに対する deny ルールを削除する。"""
@@ -53,7 +57,10 @@ class FirewallController:
         """
         validated = self._validate_ip(ip)
         cmd = self._build_cmd(["insert", "1", "deny", "out", "to", validated, "comment", comment])
-        return self._run(cmd)
+        if self._run(cmd):
+            return True
+        # block_ip()と同じ理由のフォールバック（ルール0件では insert 1 が使えない）
+        return self._run_append_fallback(["deny", "out", "to", validated, "comment", comment])
 
     def unblock_out_to(self, ip: str) -> bool:
         """指定IP宛の deny outルールを削除する。"""
@@ -127,6 +134,10 @@ class FirewallController:
         if os.geteuid() != 0:
             return ["sudo", *base]
         return base
+
+    def _run_append_fallback(self, args: list[str]) -> bool:
+        self._log_info("ufw insert 1 が失敗したため、末尾追加のdenyルールで再試行します。")
+        return self._run(self._build_cmd(args))
 
     def _run(self, cmd: list[str]) -> bool:
         if self._dry_run:

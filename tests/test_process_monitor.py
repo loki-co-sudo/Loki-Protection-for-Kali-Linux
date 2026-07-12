@@ -6,11 +6,11 @@ from unittest.mock import MagicMock, patch
 from loki_protection.process_monitor import ProcessMonitor
 
 
-def _proc(pid, name, uid, cmdline=None, ppid=1, exe=None):
+def _proc(pid, name, uid, cmdline=None, ppid=1, exe=None, euid=None):
     info = {
         "pid": pid,
         "name": name,
-        "uids": SimpleNamespace(real=uid),
+        "uids": SimpleNamespace(real=uid, effective=uid if euid is None else euid),
         "cmdline": cmdline or [name],
         "ppid": ppid,
         "exe": exe,
@@ -89,6 +89,19 @@ class ProcessMonitorTest(unittest.TestCase):
         with patch("loki_protection.process_monitor.psutil.process_iter", return_value=procs):
             monitor._scan()
         alert_manager.alert.assert_not_called()
+
+    def test_suid_escalated_process_is_audited(self):
+        # suidバイナリ経由の昇格はreal UIDが一般ユーザーのままeffective UIDだけが
+        # rootになる。realだけを見ると監査をすり抜けるため、euid=0も対象とする。
+        monitor, alert_manager = _make_monitor()
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[]):
+            monitor._scan()
+        procs = [_proc(800, "bash", 1000, euid=0, cmdline=["bash", "-p"])]
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=procs):
+            monitor._scan()
+
+        severities = [c.kwargs["severity"] for c in alert_manager.alert.call_args_list]
+        self.assertIn("critical", severities)
 
     def test_dead_pid_pruned_from_known_pids(self):
         monitor, alert_manager = _make_monitor()

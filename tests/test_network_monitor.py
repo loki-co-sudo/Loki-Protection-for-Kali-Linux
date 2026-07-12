@@ -346,6 +346,55 @@ class NetworkMonitorConntrackBackendTest(unittest.TestCase):
         self.assertEqual(kwargs["event_type"], "unknown_inbound_connection")
         self.assertEqual(kwargs["details"]["remote_ip"], "198.51.100.9")
 
+    def test_conntrack_inbound_to_non_listening_port_is_not_misclassified_as_egress(self):
+        # リッスンしていないポートへのinbound SYN（ポートスキャン等）もconntrackの
+        # [NEW]イベントとして現れる。LISTENポートによる推定だとoutboundと誤分類され、
+        # 「egress(リバースシェル)検知」の誤報や攻撃元IPへの誤った方向の遮断
+        # （deny out to <攻撃元>）につながるため、conntrackの確定方向を使うこと。
+        monitor, alert_manager, firewall = _make_monitor()
+        source = ConntrackEventSource(conntrack_path="/usr/sbin/conntrack")
+        source._local_ips = {"10.0.0.5"}
+        monitor._conntrack_source = source
+
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline（リッスン中のポートは無い）
+
+        source.handle_line(
+            "[NEW] tcp 6 120 SYN_SENT src=198.51.100.9 dst=10.0.0.5 sport=55555 dport=9999 "
+            "[UNREPLIED] src=10.0.0.5 dst=198.51.100.9 sport=9999 dport=55555"
+        )
+
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            with patch.object(NetworkMonitor, "_safe_proc_name", return_value="unknown"):
+                monitor._scan()
+
+        alert_manager.alert.assert_called_once()
+        kwargs = alert_manager.alert.call_args.kwargs
+        self.assertEqual(kwargs["event_type"], "unknown_inbound_connection")
+        firewall.block_ip.assert_called_once_with("198.51.100.9", comment="loki-protection:auto-block")
+        firewall.block_out_to.assert_not_called()
+
+    def test_conntrack_outbound_direction_still_classified_as_egress(self):
+        monitor, alert_manager, firewall = _make_monitor()
+        source = ConntrackEventSource(conntrack_path="/usr/sbin/conntrack")
+        source._local_ips = {"10.0.0.5"}
+        monitor._conntrack_source = source
+
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline
+
+        source.handle_line(
+            "[NEW] tcp 6 120 SYN_SENT src=10.0.0.5 dst=198.51.100.50 sport=54321 dport=4444 "
+            "[UNREPLIED] src=198.51.100.50 dst=10.0.0.5 sport=4444 dport=54321"
+        )
+
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            with patch.object(NetworkMonitor, "_safe_proc_name", return_value="bash"):
+                monitor._scan()
+
+        alert_manager.alert.assert_called_once()
+        self.assertEqual(alert_manager.alert.call_args.kwargs["event_type"], "unknown_outbound_connection")
+
     def test_dead_conntrack_stream_does_not_blind_psutil_detection(self):
         # conntrackプロセスの起動(Popen)自体は成功しても、権限不足等で実際には
         # イベントを一切流せていない（snapshot()が常に空）ケースの回帰テスト。

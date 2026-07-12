@@ -44,7 +44,7 @@ class LokiProtectionDaemon:
         self._alert_manager = AlertManager(
             self._logger,
             notification_enabled=config.get("notification", {}).get("enabled", True),
-            event_exporter=self._build_event_exporter(config),
+            event_exporter=self._build_event_exporter(config, self._logger),
         )
         self._firewall = FirewallController(logger=self._logger, dry_run=dry_run)
         self._default_deny = DefaultDenyController(
@@ -79,7 +79,13 @@ class LokiProtectionDaemon:
         self._write_pid_file()
 
         if self._default_deny.is_enabled():
-            applied = self._default_deny.apply()
+            try:
+                applied = self._default_deny.apply()
+            except Exception as exc:
+                # ここで例外を伝播させるとRestart=alwaysによる再起動ループになるため、
+                # 適用失敗（critical通知）として扱いデーモン自体は起動を継続する
+                self._logger.warning(f"default-deny の適用中に予期しないエラーが発生しました: {exc}")
+                applied = False
             directions_label = "・".join(self._default_deny.enabled_directions())
             self._alert_manager.alert(
                 event_type="default_deny",
@@ -165,7 +171,7 @@ class LokiProtectionDaemon:
         self._crash_marker.mark_clean_stop()
 
     @staticmethod
-    def _build_event_exporter(config: dict[str, Any]) -> EventExporter | None:
+    def _build_event_exporter(config: dict[str, Any], logger: Any = None) -> EventExporter | None:
         # T4-2: 既定off。外部ツール（ai-edr等）向けのオプトイン出力アダプタ。
         export_cfg = config.get("event_export", {})
         if not export_cfg.get("enabled", False):
@@ -173,6 +179,7 @@ class LokiProtectionDaemon:
         return EventExporter(
             output_path=export_cfg.get("output_path", "/var/log/loki-protection-events.jsonl"),
             min_severity=export_cfg.get("min_severity", "critical"),
+            logger=logger,
         )
 
     def _install_signal_handlers(self) -> None:

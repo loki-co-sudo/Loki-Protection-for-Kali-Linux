@@ -59,6 +59,44 @@ class FirewallControllerTest(unittest.TestCase):
                 ok = fw.block_ip("198.51.100.1")
                 self.assertFalse(ok)
 
+    def test_block_ip_falls_back_to_append_when_insert_position_invalid(self):
+        # ufwは既存ルールが0件だと `insert 1` を "Invalid position" で拒否する。
+        # enable直後のルール未追加環境で自動遮断が全滅しないよう、末尾追加へ
+        # フォールバックすること。
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        results = [
+            MagicMock(returncode=1, stderr="ERROR: Invalid position '1'"),
+            MagicMock(returncode=0, stderr=""),
+        ]
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run", side_effect=results) as mock_run:
+                ok = fw.block_ip("198.51.100.1", comment="test")
+        self.assertTrue(ok)
+        self.assertEqual(mock_run.call_count, 2)
+        fallback_cmd = mock_run.call_args_list[1][0][0]
+        self.assertEqual(
+            fallback_cmd,
+            ["/usr/sbin/ufw", "deny", "from", "198.51.100.1", "to", "any", "comment", "test"],
+        )
+
+    def test_block_out_to_falls_back_to_append_when_insert_position_invalid(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        results = [
+            MagicMock(returncode=1, stderr="ERROR: Invalid position '1'"),
+            MagicMock(returncode=0, stderr=""),
+        ]
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run", side_effect=results) as mock_run:
+                ok = fw.block_out_to("198.51.100.1", comment="test")
+        self.assertTrue(ok)
+        fallback_cmd = mock_run.call_args_list[1][0][0]
+        self.assertEqual(
+            fallback_cmd,
+            ["/usr/sbin/ufw", "deny", "out", "to", "198.51.100.1", "comment", "test"],
+        )
+
     def test_allow_from_builds_safe_argument_list(self):
         fw = FirewallController(dry_run=False)
         fw._ufw_path = "/usr/sbin/ufw"

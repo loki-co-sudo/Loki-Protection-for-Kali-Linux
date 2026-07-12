@@ -55,7 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser(
         "restore-firewall",
-        help="default_deny_inbound適用中の異常終了からの手動復旧（UFW設定をバックアップから復元）",
+        help="default-deny (inbound/egress) 適用中の異常終了からの手動復旧（UFW設定をバックアップから復元）",
     )
 
     sub.add_parser(
@@ -186,6 +186,7 @@ def _cmd_whitelist(args: argparse.Namespace) -> int:
         if args.ip not in whitelist:
             whitelist.append(args.ip)
             save_config(args.config, config)
+            _print_config_change_note()
         print(f"{args.ip} をホワイトリストに追加しました")
         return 0
 
@@ -193,12 +194,23 @@ def _cmd_whitelist(args: argparse.Namespace) -> int:
         if args.ip in whitelist:
             whitelist.remove(args.ip)
             save_config(args.config, config)
+            _print_config_change_note()
             print(f"{args.ip} をホワイトリストから削除しました")
         else:
             print(f"{args.ip} はホワイトリストにありません")
         return 0
 
     return 1
+
+
+def _print_config_change_note() -> None:
+    """設定ファイルをCLIが書き換えた際の注意（反映タイミングと改ざん検知アラート）。"""
+    print(
+        "注意: 変更を稼働中のデーモンへ反映するには再起動が必要です"
+        "（例: sudo systemctl restart loki-protection）。\n"
+        "また、デーモン稼働中は設定ファイル自体が改ざん検知の監視対象のため、"
+        "この正当な変更に対しても「重要ファイルの変更を検知」アラートが1件発報されます。"
+    )
 
 
 def _cmd_test_notify(args: argparse.Namespace) -> int:
@@ -264,9 +276,9 @@ def _cmd_restore_firewall(args: argparse.Namespace) -> int:
     fw = FirewallController(dry_run=False)
     controller = DefaultDenyController(fw, config)
     if controller.restore():
-        print("default_deny_inbound のUFW設定をバックアップから復元しました。")
+        print("default-deny (inbound/egress) のUFW設定をバックアップから復元しました。")
         return 0
-    print("復元対象がありません（default_deny_inbound は未適用か、既に復元済みです）。")
+    print("復元対象がありません（default-deny は未適用か、既に復元済みです）。")
     return 1
 
 

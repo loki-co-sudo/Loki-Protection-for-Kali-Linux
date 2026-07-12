@@ -149,6 +149,7 @@ class NetworkMonitor(threading.Thread):
         current_established: set[tuple[str, int, int]] = {
             (c.raddr.ip, c.raddr.port, c.laddr.port) for c in established_conns
         }
+        conntrack_directions: dict[tuple[str, int, int], str] = {}
         if self._conntrack_source is not None:
             # conntrackイベントバックエンドはpsutilのスナップショットを置き換えるのではなく
             # 「加算」する。conntrackプロセスが権限不足等で実際にはイベントを流せていない
@@ -156,9 +157,10 @@ class NetworkMonitor(threading.Thread):
             # ESTABLISHED接続を一切検知できなくなる事態（inbound自動遮断の無効化）を防ぐ。
             # 接続してすぐ閉じる短命な接続は、conntrackのイベント購読が正しく機能していれば
             # ここに加算分として現れる。
-            current_established |= {
-                (c.raddr.ip, c.raddr.port, c.laddr.port) for c in self._conntrack_source.snapshot()
-            }
+            for c in self._conntrack_source.snapshot():
+                key = (c.raddr.ip, c.raddr.port, c.laddr.port)
+                current_established.add(key)
+                conntrack_directions[key] = c.direction
 
         if not self._baseline_done:
             # 起動直後に既に開いているポート/接続は正常な既存状態として扱い、通知しない
@@ -175,14 +177,35 @@ class NetworkMonitor(threading.Thread):
         self._prev_listen_ports = current_listen_ports
 
         new_established = current_established - self._handled_established
-        for raddr_ip, raddr_port, laddr_port in new_established:
-            if laddr_port not in current_listen_ports and laddr_port not in self._prev_listen_ports:
-                # 自ホストが接続を待ち受けているポートでなければ Inbound ではなく Outbound (egress) とみなす
+        for key in new_established:
+            raddr_ip, raddr_port, laddr_port = key
+            # conntrack由来の接続はイベントに含まれる確定した方向を使う。LISTENポートに
+            # よる推定だと、リッスンしていないポートへのinbound SYN（ポートスキャン等も
+            # conntrackの[NEW]として現れる）をoutboundと誤分類し、攻撃元への誤った
+            # egress遮断・「リバースシェルの可能性」の誤報につながるため。
+            direction = conntrack_directions.get(key)
+            if direction is None:
+                # psutil由来: 自ホストが待ち受けているポートでなければ Outbound (egress) とみなす
+                direction = (
+                    "outbound"
+                    if laddr_port not in current_listen_ports and laddr_port not in self._prev_listen_ports
+                    else "inbound"
+                )
+            if direction == "outbound":
                 self._on_outbound_connection(raddr_ip, raddr_port, laddr_port, conns)
-                continue
-            self._on_inbound_connection(raddr_ip, raddr_port, laddr_port, conns)
+            else:
+                self._on_inbound_connection(raddr_ip, raddr_port, laddr_port, conns)
         # 消えた接続はメモリ節約のため追跡対象から外す
         self._handled_established = current_established
+        # クールダウンが切れたIPの記録も破棄する（長期稼働での無限成長を防ぐ）
+        self._prune_expired_action_times()
+
+    def _prune_expired_action_times(self) -> None:
+        now = time.monotonic()
+        for table in (self._last_action_time, self._egress_last_action_time):
+            expired = [ip for ip, t in table.items() if now - t >= self._block_cooldown]
+            for ip in expired:
+                del table[ip]
 
     def _on_new_listen_port(self, port: int, conns: list) -> None:
         proc_name = "unknown"

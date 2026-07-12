@@ -220,6 +220,63 @@ class DefaultDenyApplyRestoreTest(unittest.TestCase):
             self.assertFalse((backup_dir / ".applied.json").exists())
 
 
+class DefaultDenyInvalidEntryTest(unittest.TestCase):
+    """設定に不正なIP/CIDRエントリが混ざっていても、デーモンを落とさずスキップする。
+
+    以前はFirewallErrorが未捕捉のままデーモン起動処理へ伝播し、
+    systemdのRestart=alwaysによる再起動ループを引き起こしていた。
+    """
+
+    def test_invalid_whitelist_entry_is_skipped_without_raising(self):
+        with TemporaryDirectory() as tmp:
+            controller, firewall, _, _ = _make_controller(
+                tmp, whitelist_ips=["203.0.113.10", "not-an-ip.example.com"]
+            )
+            with patch("loki_protection.default_deny.psutil.net_connections", return_value=[]):
+                self.assertTrue(controller.apply())
+            allowed = {c.args[0] for c in firewall.allow_from.call_args_list}
+            self.assertEqual(allowed, {"203.0.113.10", "127.0.0.0/8"})
+
+    def test_all_entries_invalid_refuses_apply_as_lockout_guard(self):
+        # 不正エントリを除外した結果、許可IPが0件になる場合は
+        # 「許可IPなし」と同じセルフロックアウト防止の経路で適用を中止する
+        with TemporaryDirectory() as tmp:
+            controller, firewall, _, _ = _make_controller(
+                tmp, whitelist_ips=["bad-entry"], trusted_networks=["also/bad"]
+            )
+            with patch("loki_protection.default_deny.psutil.net_connections", return_value=[]):
+                self.assertFalse(controller.apply())
+            firewall.allow_from.assert_not_called()
+            firewall.set_default_deny_incoming.assert_not_called()
+
+    def test_unexpected_firewall_error_rolls_back_instead_of_raising(self):
+        from loki_protection.firewall import FirewallError
+
+        with TemporaryDirectory() as tmp:
+            controller, firewall, backup_dir, _ = _make_controller(tmp)
+            firewall.allow_from.side_effect = FirewallError("boom")
+            with patch("loki_protection.default_deny.psutil.net_connections", return_value=[]):
+                self.assertFalse(controller.apply())  # 例外を伝播させない
+            firewall.reload.assert_called_once()
+            self.assertFalse((backup_dir / ".applied.json").exists())
+
+
+class DefaultDenyBackupFailureTest(unittest.TestCase):
+    def test_apply_aborts_when_backup_cannot_be_written(self):
+        # バックアップ無しで適用すると原状復帰の手段を失う（マーカーも書けず
+        # restore()がno-opになり、default-denyが恒久残留する）ため中止すること。
+        with TemporaryDirectory() as tmp:
+            controller, firewall, _, _ = _make_controller(tmp)
+            # backup_dirの親をファイルにして mkdir を必ず失敗させる
+            blocker = Path(tmp) / "blocker"
+            blocker.write_text("", encoding="utf-8")
+            controller._backup_dir = blocker / "backup"
+            with patch("loki_protection.default_deny.psutil.net_connections", return_value=[]):
+                self.assertFalse(controller.apply())
+            firewall.allow_from.assert_not_called()
+            firewall.set_default_deny_incoming.assert_not_called()
+
+
 class DefaultDenyEgressTest(unittest.TestCase):
     def test_egress_disabled_by_default(self):
         with TemporaryDirectory() as tmp:
