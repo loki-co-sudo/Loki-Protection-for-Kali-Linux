@@ -155,10 +155,14 @@ def _cmd_block(args: argparse.Namespace) -> int:
 def _cmd_unblock(args: argparse.Namespace) -> int:
     fw = FirewallController(dry_run=args.dry_run)
     try:
-        ok = fw.unblock_ip(args.ip)
+        # inbound(block_ip)・egress(block_out_to)どちらで遮断されたIPかを利用者が
+        # 意識しなくて済むよう、両方向のルール削除を試みる（存在しない方は無害に失敗する）。
+        inbound_ok = fw.unblock_ip(args.ip)
+        egress_ok = fw.unblock_out_to(args.ip)
     except FirewallError as exc:
         print(f"エラー: {exc}", file=sys.stderr)
         return 1
+    ok = inbound_ok or egress_ok
     print(f"{args.ip} の遮断を解除しました" if ok else f"{args.ip} の解除に失敗しました")
     return 0 if ok else 1
 

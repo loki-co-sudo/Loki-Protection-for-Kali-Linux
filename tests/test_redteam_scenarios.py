@@ -52,6 +52,7 @@ def _make_network_monitor(**network_overrides):
     alert_manager = MagicMock()
     firewall = MagicMock()
     firewall.block_ip.return_value = True
+    firewall.block_out_to.return_value = True
     monitor = NetworkMonitor(config, alert_manager, firewall, threading.Event(), logger=None)
     return monitor, alert_manager, firewall
 
@@ -122,7 +123,7 @@ class ReverseShellScenarioTest(unittest.TestCase):
         self.assertEqual(kwargs["severity"], "critical")
         self.assertEqual(kwargs["details"]["remote_ip"], "198.51.100.200")
         # 既定ではegress.auto_block=falseのため検知のみ（誤検知でpentest通信を止めない設計）
-        firewall.block_ip.assert_not_called()
+        firewall.block_out_to.assert_not_called()
 
     def test_reverse_shell_to_c2_is_auto_blocked_when_egress_auto_block_enabled(self):
         monitor, alert_manager, firewall = _make_network_monitor(egress={"auto_block": True})
@@ -135,7 +136,7 @@ class ReverseShellScenarioTest(unittest.TestCase):
         with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[reverse_shell]):
             monitor._scan()
 
-        firewall.block_ip.assert_called_once_with("198.51.100.200", comment="loki-protection:egress-auto-block")
+        firewall.block_out_to.assert_called_once_with("198.51.100.200", comment="loki-protection:egress-auto-block")
 
 
 class CredentialTheftScenarioTest(unittest.TestCase):

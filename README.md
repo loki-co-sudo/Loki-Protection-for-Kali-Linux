@@ -77,7 +77,7 @@ sudo bash scripts/uninstall.sh
 
 - **`whitelist_ips` に、ペネトレーションテストのターゲットIPおよび自分の管理端末のIPを必ず設定してください。** 設定しない場合、正当な通信であっても未知のIPとして遮断される可能性があります。
 - 既定で `protect_active_ssh_sessions_on_start: true` になっており、デーモン起動時点で接続中のSSHセッション元IPは自動的に保護されます。ただし **デーモン起動後に新しいIPからSSH接続する場合は、事前に `whitelist_ips` へ追加するか `auto_block` を無効化してください。**
-- 誤って自分自身を遮断してしまった場合は、以下のコマンドで即座に解除できます。
+- 誤って自分自身を遮断してしまった場合は、以下のコマンドで即座に解除できます（`unblock` は inbound自動遮断・egress自動遮断のどちらで遮断されたIPかを意識せず、両方向のルールを解除しようと試みます）。
 
   ```bash
   sudo loki-protection unblock <遮断されたIP>
@@ -144,7 +144,7 @@ T1-1のegress検知を「予防」に格上げする機能です。許可した�
   - 監視自体を無効化したい場合は `integrity.watch_config_file` を `false` にしてください。
   - **`protection_mode: "off"`（既定）でも検知自体は有効なため、`loki-protection whitelist add/remove` を実行するとCLIによる正当な変更でも「🔒 重要ファイルの変更を検知」Criticalアラートが1件発報されます。** `/etc/passwd` 等の既存の監視対象と同じ挙動（監視対象への変更は変更主体を問わず検知する）ですが、config.json はCLI自身が日常的に書き換えるファイルであるため、想定内のアラートである旨をあらかじめ把握しておいてください。デーモン稼働中に `whitelist add/remove` を使う場合は、このアラートが出ることを前提に運用するか、事前にデーモンを停止してください。
 - **`log_append_only`（既定 `false`, opt-in）**: ログファイル（`log_path`）へ `chattr +a` を付与し、削除・過去分の上書きを防ぎます。
-  - ローテーション（`RotatingFileHandler`、既定10MBごと）時はカーネルが append-only ファイルの rename 自体を拒否するため、Loki Protection が自動的に一時的に `-a` を外してからローテーションし、新しいファイルへ `+a` を再付与します。
+  - ローテーション（`RotatingFileHandler`、既定10MBごと）時はカーネルが append-only ファイルの rename・unlink を拒否するため、Loki Protection はアクティブなログファイルだけでなく、既にローテーション済みの世代ファイル（`.1`〜`.backupCount`。世代シフトの際にrenameまたは上書き削除の対象になるため）も含めて一時的に `-a` を外してからローテーションし、完了後に全世代へ `+a` を再付与します（2回目以降のローテーションでも欠けなく保護されます）。
   - `chattr` が利用できない環境（コマンド未インストール等）では警告ログを出して通常のログ出力は継続します（デーモンは停止しません）。
   - `CAP_LINUX_IMMUTABLE` 権限が必要です（`systemd/loki-protection.service` の `CapabilityBoundingSet` には既定で含まれています）。
   - 有効化すると、ログファイルの手動削除やローテーション世代数（`backupCount=5`）を超えた古いログの自動削除にも `chattr -a` の解除が必要になる点に注意してください。
@@ -262,7 +262,7 @@ sudo loki-protection whitelist list
 | `loki-protection init-config` | デフォルト設定ファイルを作成 |
 | `loki-protection status` | 稼働状況を表示 |
 | `loki-protection block <IP>` | 指定IPを即座にUFWで遮断 |
-| `loki-protection unblock <IP>` | 指定IPの遮断を解除 |
+| `loki-protection unblock <IP>` | 指定IPの遮断を解除（inbound/egressどちらの自動遮断ルールも解除を試みる） |
 | `loki-protection whitelist add/remove/list <IP>` | ホワイトリスト管理 |
 | `loki-protection test-notify` | デスクトップ通知の動作確認 |
 | `loki-protection install-service` / `uninstall-service` | systemdサービスの登録/解除（要root） |

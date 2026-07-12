@@ -68,8 +68,14 @@ class _AppendOnlyRotatingFileHandler(logging.handlers.RotatingFileHandler):
         self._apply_append_only(self.baseFilename)
 
     def doRollover(self) -> None:
+        # RotatingFileHandlerの世代シフト（.1→.2, .2→.3, ...）はrenameだけでなく、
+        # 最古の世代を上書きする際のos.removeも伴う。+a (append-only)が付いたままだと
+        # カーネルがIS_APPEND(inode)によりrename/unlinkの両方をEPERMで拒否するため、
+        # アクティブファイルだけでなく既存の世代ファイル全てを事前に解除する必要がある
+        # （2回目以降のローテーションが必ず失敗するバグの修正）。
         if self._chattr_path:
-            _run_chattr("-a", self.baseFilename, self._chattr_path)
+            for target in [self.baseFilename, *self._existing_backup_paths()]:
+                _run_chattr("-a", target, self._chattr_path)
         super().doRollover()
         self._apply_append_only(self.baseFilename)
         if self._chattr_path:

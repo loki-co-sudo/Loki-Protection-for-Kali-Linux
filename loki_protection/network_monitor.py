@@ -278,7 +278,7 @@ class NetworkMonitor(threading.Thread):
         block_error = None
         if self._egress_auto_block:
             try:
-                blocked = self._firewall.block_ip(ip, comment="loki-protection:egress-auto-block")
+                blocked = self._firewall.block_out_to(ip, comment="loki-protection:egress-auto-block")
             except FirewallError as exc:
                 block_error = str(exc)
 

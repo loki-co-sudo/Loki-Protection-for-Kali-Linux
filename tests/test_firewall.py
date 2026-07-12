@@ -108,6 +108,41 @@ class FirewallControllerTest(unittest.TestCase):
         with self.assertRaises(FirewallError):
             fw.allow_out_to("not-a-cidr; rm -rf /")
 
+    def test_block_out_to_builds_safe_argument_list(self):
+        # egress(outbound)遮断は"from"ではなく"out to"方向でなければ、C2宛の外向き
+        # 通信を実際には遮断できない（inbound用ルールとの取り違え防止の回帰確認）
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stderr="")
+                ok = fw.block_out_to("198.51.100.1", comment="test")
+                self.assertTrue(ok)
+                called_cmd = mock_run.call_args[0][0]
+                self.assertEqual(
+                    called_cmd,
+                    ["/usr/sbin/ufw", "insert", "1", "deny", "out", "to", "198.51.100.1", "comment", "test"],
+                )
+
+    def test_block_out_to_rejects_invalid_ip(self):
+        fw = FirewallController(dry_run=True)
+        with self.assertRaises(FirewallError):
+            fw.block_out_to("not-an-ip; rm -rf /")
+
+    def test_unblock_out_to_builds_safe_argument_list(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stderr="")
+                ok = fw.unblock_out_to("198.51.100.1")
+                self.assertTrue(ok)
+                called_cmd = mock_run.call_args[0][0]
+                self.assertEqual(
+                    called_cmd,
+                    ["/usr/sbin/ufw", "delete", "deny", "out", "to", "198.51.100.1"],
+                )
+
     def test_set_default_deny_outgoing_builds_expected_command(self):
         fw = FirewallController(dry_run=False)
         fw._ufw_path = "/usr/sbin/ufw"

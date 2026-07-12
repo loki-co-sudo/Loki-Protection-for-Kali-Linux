@@ -44,6 +44,23 @@ class FirewallController:
         cmd = self._build_cmd(["delete", "deny", "from", validated, "to", "any"])
         return self._run(cmd)
 
+    def block_out_to(self, ip: str, comment: str = "loki-protection") -> bool:
+        """指定IP宛の通信を最優先ルールで拒否する（egress/outbound遮断用）。
+
+        block_ip() は inbound方向（`from <ip> to any`）のルールを作るため、
+        自ホストから外部への outbound 接続（リバースシェル/C2ビーコン等）は
+        遮断できない。egressを実際に遮断するには out方向のルールが必要。
+        """
+        validated = self._validate_ip(ip)
+        cmd = self._build_cmd(["insert", "1", "deny", "out", "to", validated, "comment", comment])
+        return self._run(cmd)
+
+    def unblock_out_to(self, ip: str) -> bool:
+        """指定IP宛の deny outルールを削除する。"""
+        validated = self._validate_ip(ip)
+        cmd = self._build_cmd(["delete", "deny", "out", "to", validated])
+        return self._run(cmd)
+
     def allow_from(self, ip_or_cidr: str, comment: str = "loki-protection") -> bool:
         """指定IP/CIDRからの通信を許可する（default-deny適用時のホワイトリスト用）。"""
         validated = self._validate_ip_or_network(ip_or_cidr)

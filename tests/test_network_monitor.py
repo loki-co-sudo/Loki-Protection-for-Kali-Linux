@@ -37,6 +37,7 @@ def _make_monitor(**network_overrides):
     alert_manager = MagicMock()
     firewall = MagicMock()
     firewall.block_ip.return_value = True
+    firewall.block_out_to.return_value = True
     stop_event = threading.Event()
     monitor = NetworkMonitor(config, alert_manager, firewall, stop_event, logger=None)
     return monitor, alert_manager, firewall
@@ -239,7 +240,7 @@ class NetworkMonitorEgressTest(unittest.TestCase):
         with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[outbound]):
             monitor._scan()
 
-        firewall.block_ip.assert_called_once_with("198.51.100.50", comment="loki-protection:egress-auto-block")
+        firewall.block_out_to.assert_called_once_with("198.51.100.50", comment="loki-protection:egress-auto-block")
         self.assertTrue(alert_manager.alert.call_args.kwargs["details"]["blocked"])
 
     def test_egress_disabled_suppresses_outbound_alert(self):
@@ -256,7 +257,7 @@ class NetworkMonitorEgressTest(unittest.TestCase):
             monitor._scan()
 
         alert_manager.alert.assert_not_called()
-        firewall.block_ip.assert_not_called()
+        firewall.block_out_to.assert_not_called()
 
     def test_inbound_and_outbound_still_distinguished_by_listen_state(self):
         # 既存の inbound 挙動が outbound 分類の追加で壊れていないことの回帰確認

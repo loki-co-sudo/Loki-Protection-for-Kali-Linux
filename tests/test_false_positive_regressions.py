@@ -50,6 +50,7 @@ def _make_network_monitor(**network_overrides):
     alert_manager = MagicMock()
     firewall = MagicMock()
     firewall.block_ip.return_value = True
+    firewall.block_out_to.return_value = True
     monitor = NetworkMonitor(config, alert_manager, firewall, threading.Event(), logger=None)
     return monitor, alert_manager, firewall
 

@@ -143,6 +143,36 @@ class AppendOnlyLogHandlerTest(unittest.TestCase):
                 self.assertIn(["/usr/bin/chattr", "+a", f"{log_path}.1"], calls[1:])
             handler.close()
 
+    def test_second_rollover_removes_append_only_from_existing_backups_before_rename(self):
+        # 実際の chattr +a はrenameだけでなくunlink(世代シフトでの上書き削除)も拒否するため、
+        # 2回目以降のローテーションでは "アクティブファイル" だけでなく "既存の.1" も
+        # 事前に -a を解除しておかないと、.1 -> .2 のrenameがEPERMで失敗する
+        # （このガードが無いと2回目のローテーションから恒久的に壊れるリグレッション）。
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            with patch("loki_protection.logging_utils.subprocess.run") as mock_run, patch(
+                "loki_protection.logging_utils.os.geteuid", return_value=0
+            ):
+                mock_run.return_value = MagicMock(returncode=0)
+                handler = _AppendOnlyRotatingFileHandler(
+                    str(log_path), maxBytes=10, backupCount=2, encoding="utf-8", chattr_path="/usr/bin/chattr"
+                )
+                handler.doRollover()  # loki.log -> loki.log.1
+                mock_run.reset_mock()
+
+                handler.doRollover()  # loki.log.1 -> loki.log.2, loki.log -> loki.log.1
+
+                calls = [c.args[0] for c in mock_run.call_args_list]
+                minus_a_calls = [c for c in calls if c[1] == "-a"]
+                rename_call_index = calls.index(minus_a_calls[-1])
+                # renameより前に、アクティブファイルと既存の.1の両方から-aが外れていること
+                self.assertIn(["/usr/bin/chattr", "-a", str(log_path)], calls[: rename_call_index + 1])
+                self.assertIn(["/usr/bin/chattr", "-a", f"{log_path}.1"], calls[: rename_call_index + 1])
+                # ローテーション後は新世代(.1, .2)双方に+aが再付与されていること
+                self.assertIn(["/usr/bin/chattr", "+a", f"{log_path}.1"], calls)
+                self.assertIn(["/usr/bin/chattr", "+a", f"{log_path}.2"], calls)
+            handler.close()
+
     def test_unavailable_chattr_warns_but_does_not_raise(self):
         with TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "loki.log"
