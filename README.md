@@ -26,6 +26,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
   - `"restore"`: 変更検知時に起動時スナップショットから自動復元する（ファイル種別の対象のみ。ディレクトリは検知のみ継続）
   - 詳細と副作用の注意は「4. 安全に使うための注意事項」を参照
 - UID 0（root）で新規に起動したプロセスを毎秒監査し、`nc` / `bash` / `python3` などの不審なプロセス名を持つプロセスが root 権限で起動した場合に Critical アラート
+- **相互ホワイトリスト（`process.ignore_paths` / `ignore_cmdline_substrings`, `integrity.ignore_paths`）**: Loki Hearing (ai-edr) 等、同一ホストで併用する正当なroot権限ツールとの誤検知を抑制。詳細は「4. 安全に使うための注意事項」の「Loki Hearing (ai-edr) と併用する場合の推奨設定」を参照
 
 ### モジュールC: アラート・通知システム
 - `notify-send` によるデスクトップ通知（重要度に応じて urgency / アイコンを変更）
@@ -132,6 +133,35 @@ T1-1のegress検知を「予防」に格上げする機能です。許可した�
   - スナップショットはデーモン再起動をまたいで維持されます（改ざん後に再起動すると、その時点の内容を新たな「正解」として上書きしてしまうことを防ぐため）。ベースラインをリセットしたい場合は `/etc/loki-protection/integrity-backup/` を手動で削除してから再起動してください。
 - 有効化するには `config.json` の `integrity.protection_mode` を `"immutable"` または `"restore"` にします。
 
+### Loki Hearing (ai-edr) と併用する場合の推奨設定
+
+同一ホストで Loki Protection と [Loki Hearing (ai-edr)](../Loki%20Hearing/) を併用する場合、役割分担は明確です:
+
+| 領域 | 担当 |
+|---|---|
+| ネットワーク境界（IP遮断・inbound/egress・UFW） | **Loki Protection** |
+| ホスト内挙動（プロセス kill/suspend・永続化削除・ファイル隔離・LLMトリアージ） | **Loki Hearing (ai-edr)** |
+
+Loki Protection はプロセスを kill/quarantine しません（検知して ai-edr に委ねる想定）。ai-edr はネットワーク IP 遮断をしません。ただし双方が互いの正当な動作を「攻撃」と誤認する既知の摩擦点があるため、以下の除外設定を追加してください。
+
+- **ai-edr の Layer2 コントローラが root で `python3` を実行すると、Loki の `suspicious_names` の `python3` に一致して Critical 誤報が出ます。** ai-edr がシステムの `python3` インタプリタでスクリプトを起動する構成では `exe` が `/usr/bin/python3` 等になり `process.ignore_paths` は一致しないため、実質的には `process.ignore_cmdline_substrings` が有効な除外手段になります。**必ず ai-edr のエントリポイントの絶対パス（例: `/opt/ai-edr/main.py`）を指定してください。** `"main.py"` のようなベア文字列は `cmdline` への部分一致で判定されるため、攻撃者が `python3 /tmp/main.py` のような無害に見えるコマンドラインで検知を回避できてしまいます（絶対パスであれば、攻撃者が ai-edr のインストール先に書き込める時点で既に侵害されているため実害は限定的です）。ルート権限プロセス起動自体の info ログ（`log_all_root_spawns`）は無害なので、この除外後も継続して記録されます。
+- **ai-edr が `/root/.ssh` 配下等を quarantine（ファイル移動）すると、Loki の整合性監視が「移動」を Critical 検知します。** `integrity.ignore_paths` に ai-edr の隔離先ディレクトリ（例: `/var/lib/ai-edr/quarantine`）を追加してください。
+- ai-edr の Layer1 root サービス起動を Loki が info ログに残すのは無害です（対処不要）。
+
+`ignore_cmdline_substrings` / `ignore_paths` は単純な部分一致・前方一致で判定されるため、**エントリは可能な限り具体的に（絶対パスで）指定してください。** 曖昧なエントリは、そのままCritical検知に対する攻撃者側の抜け道になります。
+
+```jsonc
+{
+  "process": {
+    "ignore_paths": ["/opt/ai-edr"],
+    "ignore_cmdline_substrings": ["/opt/ai-edr/main.py"]
+  },
+  "integrity": {
+    "ignore_paths": ["/var/lib/ai-edr/quarantine"]
+  }
+}
+```
+
 ## 5. 設定ファイル (`/etc/loki-protection/config.json`)
 
 ```jsonc
@@ -158,13 +188,16 @@ T1-1のegress検知を「予防」に格上げする機能です。許可した�
   "integrity": {
     "enabled": true,
     "watch_paths": ["/etc/passwd", "/etc/shadow", "/root/.ssh"],
-    "protection_mode": "off"                    // opt-in。"immutable"|"restore"（副作用はREADME参照）
+    "protection_mode": "off",                   // opt-in。"immutable"|"restore"（副作用はREADME参照）
+    "ignore_paths": []                          // ai-edrの隔離先等、除外するパス（前方一致）
   },
   "process": {
     "enabled": true,
     "suspicious_names": ["nc", "ncat", "bash", "python3", "..."],
     "log_all_root_spawns": true,
-    "alert_on_suspicious_only": true
+    "alert_on_suspicious_only": true,
+    "ignore_paths": [],                         // ai-edr等の実行ファイルパス（前方一致）を除外
+    "ignore_cmdline_substrings": []              // cmdlineへの部分一致で除外（例: "ai-edr"）
   },
   "notification": { "enabled": true }
 }

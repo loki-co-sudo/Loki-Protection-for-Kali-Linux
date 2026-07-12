@@ -66,6 +66,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # "restore": 変更検知時に起動時スナップショットから自動復元する（ファイル種別の対象のみ。
         #   ディレクトリは検知のみ継続）。
         "protection_mode": "off",
+        # T4-1: Loki Hearing (ai-edr) 等が隔離(quarantine)でファイルを移動した際の
+        # 誤検知を避けるための除外パス（ai-edrの隔離先ディレクトリ等）。既定は空。
+        "ignore_paths": [],
     },
     "process": {
         "enabled": True,
@@ -78,6 +81,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "log_all_root_spawns": True,
         # デスクトップ通知は suspicious_names に一致した場合のみ発報するか
         "alert_on_suspicious_only": True,
+        # T4-1: Loki Hearing (ai-edr) 等、正当なroot権限ツールをsuspicious_names誤検知
+        # から除外する。ignore_paths は実行ファイルパスの前方一致、
+        # ignore_cmdline_substrings はcmdline文字列への部分一致で判定する。
+        # （例: ai-edrのLayer2コントローラがrootでpython3を実行するとsuspicious_namesの
+        # python3に一致しCritical誤報になるケース）
+        "ignore_paths": [],
+        "ignore_cmdline_substrings": [],
     },
     "notification": {
         "enabled": True,

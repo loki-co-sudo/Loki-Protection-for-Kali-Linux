@@ -30,11 +30,14 @@ class _TargetPathHandler(FileSystemEventHandler):
         target_paths: set[str],
         alert_manager: AlertManager,
         restore_manager: RestoreSnapshotManager | None = None,
+        ignore_paths: list[str] | None = None,
     ) -> None:
         super().__init__()
         self._targets = target_paths
         self._alert = alert_manager
         self._restore_manager = restore_manager
+        # T4-1: ai-edrの隔離(quarantine)先等、正当なツールによる既知の変更を除外する
+        self._ignore_paths = list(ignore_paths or [])
 
     # 監視対象は「内容の変更」のみ。watchdog>=3 が発行する opened/closed_no_write 等の
     # 読み取りイベントまで拾うと、通常の `ls`/`sudo`/PAM 等によるUID解決だけで
@@ -60,6 +63,8 @@ class _TargetPathHandler(FileSystemEventHandler):
             paths_to_check.append(dest_path)
 
         for path in paths_to_check:
+            if self._is_ignored(path):
+                continue
             if self._matches_target(path):
                 self._report(event.event_type, path)
 
@@ -68,6 +73,9 @@ class _TargetPathHandler(FileSystemEventHandler):
             return True
         # 監視対象ディレクトリ配下（例: /root/.ssh/authorized_keys）
         return any(path.startswith(t.rstrip("/") + "/") for t in self._targets)
+
+    def _is_ignored(self, path: str) -> bool:
+        return any(path == p or path.startswith(p.rstrip("/") + "/") for p in self._ignore_paths)
 
     def _report(self, event_type: str, path: str) -> None:
         auto_restored: bool | None = None
@@ -117,6 +125,7 @@ class IntegrityMonitor(threading.Thread):
         # "off"(既定) | "immutable" | "restore"。T2-3参照。
         self._protection_mode: str = self._cfg.get("protection_mode", "off")
         self._immutable_protector: ImmutableProtector | None = None
+        self._ignore_paths: list[str] = list(self._cfg.get("ignore_paths", []))
 
     def run(self) -> None:
         target_set = set(self._watch_paths)
@@ -131,7 +140,7 @@ class IntegrityMonitor(threading.Thread):
             )
             self._immutable_protector.apply()
 
-        handler = _TargetPathHandler(target_set, self._alert, restore_manager)
+        handler = _TargetPathHandler(target_set, self._alert, restore_manager, self._ignore_paths)
         observer = Observer()
 
         watched_dirs: set[str] = set()

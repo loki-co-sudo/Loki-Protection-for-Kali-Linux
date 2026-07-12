@@ -30,6 +30,9 @@ class ProcessMonitor(threading.Thread):
         self._suspicious_names = {n.lower() for n in self._cfg.get("suspicious_names", [])}
         self._log_all_root_spawns = self._cfg.get("log_all_root_spawns", True)
         self._alert_on_suspicious_only = self._cfg.get("alert_on_suspicious_only", True)
+        # T4-1: Loki Hearing (ai-edr) 等、正当なroot権限ツールとの相互誤検知を避けるための除外設定
+        self._ignore_paths = list(self._cfg.get("ignore_paths", []))
+        self._ignore_cmdline_substrings = list(self._cfg.get("ignore_cmdline_substrings", []))
 
         self._known_pids: set[int] = set()
         self._baseline_done = False
@@ -46,7 +49,7 @@ class ProcessMonitor(threading.Thread):
     def _scan(self) -> None:
         current_root_pids: set[int] = set()
 
-        for proc in psutil.process_iter(["pid", "name", "uids", "cmdline", "ppid"]):
+        for proc in psutil.process_iter(["pid", "name", "uids", "cmdline", "ppid", "exe"]):
             try:
                 info = proc.info
                 uids = info.get("uids")
@@ -74,10 +77,13 @@ class ProcessMonitor(threading.Thread):
     def _handle_new_root_process(self, pid: int, info: dict[str, Any]) -> None:
         name = info.get("name") or "unknown"
         cmdline = info.get("cmdline") or []
+        exe = info.get("exe")
         ppid = info.get("ppid")
         cmd_str = " ".join(cmdline) if cmdline else name
 
-        is_suspicious = self._is_suspicious(name, cmdline)
+        # T4-1: ai-edr等、既知の正当なroot権限ツールはCritical判定から除外する
+        # （root起動ログ自体は無害なので log_all_root_spawns による通常記録は継続する）
+        is_suspicious = not self._is_ignored(cmd_str, exe) and self._is_suspicious(name, cmdline)
 
         if self._log_all_root_spawns:
             self._alert.alert(
@@ -113,4 +119,11 @@ class ProcessMonitor(threading.Thread):
             base = os.path.basename(cmdline[0]).lower()
             if base in self._suspicious_names:
                 return True
+        return False
+
+    def _is_ignored(self, cmd_str: str, exe: str | None) -> bool:
+        if any(sub in cmd_str for sub in self._ignore_cmdline_substrings):
+            return True
+        if exe and any(exe == p or exe.startswith(p.rstrip("/") + "/") for p in self._ignore_paths):
+            return True
         return False

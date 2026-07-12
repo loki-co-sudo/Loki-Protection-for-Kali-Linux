@@ -31,7 +31,8 @@
       "/etc/shadow",
       "/root/.ssh"
     ],
-    "protection_mode": "off"
+    "protection_mode": "off",
+    "ignore_paths": []
   },
   "process": {
     "enabled": true,
@@ -40,7 +41,9 @@
       "perl", "python", "python3", "ruby", "php", "telnet"
     ],
     "log_all_root_spawns": true,
-    "alert_on_suspicious_only": true
+    "alert_on_suspicious_only": true,
+    "ignore_paths": [],
+    "ignore_cmdline_substrings": []
   },
   "notification": {
     "enabled": true
