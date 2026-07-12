@@ -1,17 +1,22 @@
-"""T2-1: Default-deny inbound ファイアウォールの適用（opt-in）。
+"""T2-1/T2-2: Default-deny inbound/egress ファイアウォールの適用（いずれもopt-in）。
 
 reactive（検知してから遮断）から preventive（そもそも許可したものしか通さない）への
-転換。有効化時、事前に許可した送信元（whitelist_ips・trusted_networks・起動時点で
-アクティブなSSHセッション元）以外からの新規inbound接続をUFWで拒否するベースラインを
-適用する。
+転換。有効化時、事前に許可した送信元/宛先以外の新規inbound/outbound接続をUFWで
+拒否するベースラインを適用する。
+
+inbound(T2-1)とegress(T2-2)は同じUFW設定ファイル（/etc/ufw/user.rules等）を
+共有するため、1つのコントローラで両方をまとめて管理する。片方ずつ独立した
+バックアップ/復元を行うと、後から適用した側が「既に変更済みのファイル」を
+バックアップとして保存してしまい、先に適用した側の原状復帰が壊れるため。
 
 セルフロックアウト対策を最優先とする:
 - UFWが有効化(enable)されていない環境では適用しない（適用しても何も強制されず、
   「保護されていると誤認する」方が危険なため）。
-- 許可IPが1件も無い状態では適用しない。
+- 許可対象が1件も無い状態では、該当方向（inbound/egress）の適用を行わない。
 - 適用前のUFW設定ファイルを必ずバックアップし、停止時に原状復帰する。
 - プロセスが再起動された場合でも、ディスク上のマーカーファイルにより
-  「既に適用済み」を検出し、良好なバックアップを不用意に上書きしない。
+  「既に適用済み」を検出し、良好なバックアップを不用意に上書きしない
+  （config変更を反映するには一度 `restore-firewall` してから再起動すること）。
 """
 
 from __future__ import annotations
@@ -48,18 +53,29 @@ class DefaultDenyController:
     ) -> None:
         self._firewall = firewall
         self._cfg = config.get("network", {})
+        self._egress_cfg = self._cfg.get("egress", {})
         self._logger = logger
         self._dry_run = dry_run
-        self._enabled = bool(self._cfg.get("default_deny_inbound", False))
+        self._inbound_enabled = bool(self._cfg.get("default_deny_inbound", False))
+        self._egress_enabled = bool(self._egress_cfg.get("default_deny_egress", False))
         self._backup_dir = Path(backup_dir) if backup_dir is not None else _DEFAULT_BACKUP_DIR
         self._ufw_files = ufw_files if ufw_files is not None else list(_DEFAULT_UFW_FILES)
         self._applied = False
 
     def is_enabled(self) -> bool:
-        return self._enabled
+        return self._inbound_enabled or self._egress_enabled
 
-    def collect_allow_ips(self) -> set[str]:
-        """許可対象（whitelist_ips・trusted_networks・起動時点のアクティブSSHセッション元）を集める。"""
+    def enabled_directions(self) -> list[str]:
+        """有効化されている方向を返す（ログ/アラートの表示用）。"""
+        directions = []
+        if self._inbound_enabled:
+            directions.append("inbound")
+        if self._egress_enabled:
+            directions.append("egress")
+        return directions
+
+    def collect_inbound_allow_ips(self) -> set[str]:
+        """inbound許可対象（whitelist_ips・trusted_networks・起動時アクティブSSHセッション元）。"""
         ips: set[str] = set()
         ips.update(self._cfg.get("whitelist_ips", []))
         ips.update(self._cfg.get("trusted_networks", []))
@@ -71,16 +87,42 @@ class DefaultDenyController:
             pass
         return ips
 
-    def preview(self, allow_ips: set[str] | None = None) -> list[str]:
+    def collect_egress_allow_ips(self) -> set[str]:
+        """egress許可対象（egress.whitelist_ips・whitelist_ips・trusted_networks）。
+
+        NetworkMonitorのegress検知(_is_egress_trusted)と同じ信頼範囲に合わせている。
+        """
+        ips: set[str] = set()
+        ips.update(self._egress_cfg.get("whitelist_ips", []))
+        ips.update(self._cfg.get("whitelist_ips", []))
+        ips.update(self._cfg.get("trusted_networks", []))
+        return ips
+
+    def preview(self, inbound_ips: set[str] | None = None, egress_ips: set[str] | None = None) -> list[str]:
         """--dry-run 用: 適用予定のufwコマンド一覧を返す（実行しない）。"""
-        allow_ips = allow_ips if allow_ips is not None else self.collect_allow_ips()
-        cmds = [f"ufw allow from {ip} to any comment loki-protection:default-deny-allow" for ip in sorted(allow_ips)]
-        cmds.append("ufw default deny incoming")
+        cmds: list[str] = []
+        if self._inbound_enabled:
+            inbound_ips = inbound_ips if inbound_ips is not None else self.collect_inbound_allow_ips()
+            cmds += [
+                f"ufw allow from {ip} to any comment loki-protection:default-deny-allow"
+                for ip in sorted(inbound_ips)
+            ]
+            cmds.append("ufw default deny incoming")
+        if self._egress_enabled:
+            egress_ips = egress_ips if egress_ips is not None else self.collect_egress_allow_ips()
+            cmds += [
+                f"ufw allow out to {ip} comment loki-protection:default-deny-egress-allow"
+                for ip in sorted(egress_ips)
+            ]
+            cmds.append("ufw default deny outgoing")
         return cmds
 
     def apply(self) -> bool:
-        """default-deny inboundを適用する。適用できた（または既に適用済み）場合True。"""
-        if not self._enabled:
+        """有効化されている方向(inbound/egress)のdefault-denyを適用する。
+
+        適用できた（または既に適用済み）場合True。どちらも無効ならFalse。
+        """
+        if not self.is_enabled():
             return False
 
         if self._marker_path().exists():
@@ -89,20 +131,20 @@ class DefaultDenyController:
             self._applied = True
             if self._logger:
                 self._logger.info(
-                    "default_deny_inbound は既に適用済みです（前回のバックアップを維持し、再適用しません）。"
+                    "default-deny (inbound/egress) は既に適用済みです（前回のバックアップを維持し、再適用しません）。"
                 )
             return True
 
         if not self._firewall.is_active():
             if self._logger:
                 self._logger.warning(
-                    "UFWが有効化されていないため default_deny_inbound を適用しませんでした"
+                    "UFWが有効化されていないため default-deny (inbound/egress) を適用しませんでした"
                     "（適用しても実際には何も強制されないため）。先に `sudo ufw enable` を実行してください。"
                 )
             return False
 
-        allow_ips = self.collect_allow_ips()
-        if not allow_ips:
+        inbound_ips = self.collect_inbound_allow_ips() if self._inbound_enabled else set()
+        if self._inbound_enabled and not inbound_ips:
             if self._logger:
                 self._logger.warning(
                     "許可IPが1件もないため、セルフロックアウト防止のため default_deny_inbound の適用を"
@@ -110,29 +152,48 @@ class DefaultDenyController:
                 )
             return False
 
+        egress_ips = self.collect_egress_allow_ips() if self._egress_enabled else set()
+        if self._egress_enabled and not egress_ips:
+            if self._logger:
+                self._logger.warning(
+                    "許可宛先が1件もないため default_deny_egress の適用を中止しました。"
+                    "network.egress.whitelist_ips 等に到達先（DNSサーバ・pentestターゲット等）を設定してください。"
+                )
+            return False
+
         if self._dry_run:
             if self._logger:
                 self._logger.info(
-                    "[dry-run] default_deny_inbound 適用予定のコマンド:\n" + "\n".join(self.preview(allow_ips))
+                    "[dry-run] default-deny 適用予定のコマンド:\n"
+                    + "\n".join(self.preview(inbound_ips, egress_ips))
                 )
             return True
 
         self._backup_current_rules()
         ok = True
-        for ip in sorted(allow_ips):
-            ok = self._firewall.allow_from(ip, comment="loki-protection:default-deny-allow") and ok
-        ok = self._firewall.set_default_deny_incoming(True) and ok
+        if self._inbound_enabled:
+            for ip in sorted(inbound_ips):
+                ok = self._firewall.allow_from(ip, comment="loki-protection:default-deny-allow") and ok
+            ok = self._firewall.set_default_deny_incoming(True) and ok
+        if self._egress_enabled:
+            for ip in sorted(egress_ips):
+                ok = self._firewall.allow_out_to(ip, comment="loki-protection:default-deny-egress-allow") and ok
+            ok = self._firewall.set_default_deny_outgoing(True) and ok
 
         if not ok:
             if self._logger:
-                self._logger.warning("default_deny_inbound の適用中にエラーが発生しました。ロールバックします。")
+                self._logger.warning("default-deny の適用中にエラーが発生しました。ロールバックします。")
             self._restore_backup()
             return False
 
-        self._write_marker(allow_ips)
+        self._write_marker(inbound_ips, egress_ips)
         self._applied = True
         if self._logger:
-            self._logger.info(f"default_deny_inbound を適用しました（許可IP: {sorted(allow_ips)}）")
+            self._logger.info(
+                f"default-deny を適用しました"
+                f"（inbound許可: {sorted(inbound_ips) if self._inbound_enabled else '未適用'}, "
+                f"egress許可: {sorted(egress_ips) if self._egress_enabled else '未適用'}）"
+            )
         return True
 
     def restore(self) -> bool:
@@ -148,13 +209,13 @@ class DefaultDenyController:
         if not self._restore_backup():
             if self._logger:
                 self._logger.warning(
-                    "default_deny_inbound の復元に失敗しました。`loki-protection restore-firewall` で再試行してください。"
+                    "default-deny の復元に失敗しました。`loki-protection restore-firewall` で再試行してください。"
                 )
             return False
         self._marker_path().unlink(missing_ok=True)
         self._applied = False
         if self._logger:
-            self._logger.info("default_deny_inbound を適用前の状態へ復元しました。")
+            self._logger.info("default-deny を適用前の状態へ復元しました。")
         return True
 
     def _marker_path(self) -> Path:
@@ -182,14 +243,17 @@ class DefaultDenyController:
             return False
         return bool(self._firewall.reload())
 
-    def _write_marker(self, allow_ips: set[str]) -> None:
+    def _write_marker(self, inbound_ips: set[str], egress_ips: set[str]) -> None:
         try:
             self._backup_dir.mkdir(parents=True, exist_ok=True)
             self._marker_path().write_text(
                 json.dumps(
                     {
                         "applied_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-                        "allow_ips": sorted(allow_ips),
+                        "inbound_enabled": self._inbound_enabled,
+                        "inbound_allow_ips": sorted(inbound_ips),
+                        "egress_enabled": self._egress_enabled,
+                        "egress_allow_ips": sorted(egress_ips),
                     },
                     ensure_ascii=False,
                 ),
@@ -197,4 +261,4 @@ class DefaultDenyController:
             )
         except OSError as exc:
             if self._logger:
-                self._logger.warning(f"default_deny_inbound のマーカーファイル書き込みに失敗しました: {exc}")
+                self._logger.warning(f"default-deny のマーカーファイル書き込みに失敗しました: {exc}")

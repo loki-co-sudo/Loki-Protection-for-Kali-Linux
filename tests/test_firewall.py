@@ -89,6 +89,36 @@ class FirewallControllerTest(unittest.TestCase):
                 fw.set_default_deny_incoming(False)
                 self.assertEqual(mock_run.call_args[0][0], ["/usr/sbin/ufw", "default", "allow", "incoming"])
 
+    def test_allow_out_to_builds_safe_argument_list(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stderr="")
+                ok = fw.allow_out_to("203.0.113.0/24", comment="test")
+                self.assertTrue(ok)
+                called_cmd = mock_run.call_args[0][0]
+                self.assertEqual(
+                    called_cmd,
+                    ["/usr/sbin/ufw", "allow", "out", "to", "203.0.113.0/24", "comment", "test"],
+                )
+
+    def test_allow_out_to_rejects_invalid_cidr(self):
+        fw = FirewallController(dry_run=True)
+        with self.assertRaises(FirewallError):
+            fw.allow_out_to("not-a-cidr; rm -rf /")
+
+    def test_set_default_deny_outgoing_builds_expected_command(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stderr="")
+                fw.set_default_deny_outgoing(True)
+                self.assertEqual(mock_run.call_args[0][0], ["/usr/sbin/ufw", "default", "deny", "outgoing"])
+                fw.set_default_deny_outgoing(False)
+                self.assertEqual(mock_run.call_args[0][0], ["/usr/sbin/ufw", "default", "allow", "outgoing"])
+
     def test_reload_builds_expected_command(self):
         fw = FirewallController(dry_run=False)
         fw._ufw_path = "/usr/sbin/ufw"

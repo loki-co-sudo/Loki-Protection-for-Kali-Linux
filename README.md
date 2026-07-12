@@ -16,6 +16,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 - 起動時点で確立済みの SSH セッション元 IP は自動的に保護対象に追加し、デーモン自身の起動によって管理者がロックアウトされることを防止
 - 同一 IP への繰り返しの遮断・通知はクールダウン（既定300秒）で抑制（inbound と egress は別クールダウンで管理）
 - **default-deny inbound（`network.default_deny_inbound`, 既定 `false`, opt-in）**: 有効化すると「検知してから遮断」ではなく「許可した送信元以外は最初から通さない」予防的なUFWベースラインを起動時に適用し、停止時に必ず原状復帰する。詳細と安全な使い方は「4. 安全に使うための注意事項」を参照
+- **default-deny egress（`network.egress.default_deny_egress`, 既定 `false`, opt-in）**: egress検知（上記）を予防に格上げし、許可した宛先以外への新規outbound接続をUFWで拒否する。DNS等も含めて全て許可制になるため要注意（詳細は同上）
 
 ### モジュールB: ファイル整合性・特権プロセス監視
 - `watchdog` (inotify) により `/etc/passwd`, `/etc/shadow`, `/root/.ssh/` 以下の**内容変更**（作成・変更・削除・移動）をリアルタイム検知
@@ -98,6 +99,16 @@ sudo bash scripts/uninstall.sh
 
 - 有効化するには `config.json` の `network.default_deny_inbound` を `true` にします。
 
+### default-deny egress（`network.egress.default_deny_egress`, 既定 `false`, opt-in）を使う場合
+
+T1-1のegress検知を「予防」に格上げする機能です。許可した宛先（`network.egress.whitelist_ips` + `whitelist_ips` + `trusted_networks`）以外への新規outbound接続を一切遮断します。**default-deny inboundとは逆に、DNS解決・apt update・NTPなど自ホストの通常のインターネット利用も含めて全て許可制になります。** 有効化する前に必ず理解してください。
+
+- 有効化すると、DNSサーバ・パッケージミラー・pentestターゲット等、必要な宛先を **すべて** `network.egress.whitelist_ips` に明示しないとインターネットアクセスが機能しなくなります。まず `--dry-run` で影響範囲を確認することを強く推奨します。
+- inbound同様、UFWが有効化されていない環境や許可宛先が1件も無い場合は適用しません。
+- `network.default_deny_inbound` と `network.egress.default_deny_egress` は同じUFW設定ファイルを共有するため、**単一のバックアップ/復元**で両方を管理します（両方同時に有効化しても安全です）。片方だけ有効化することも可能です。
+- 復元手順・`--dry-run`・`restore-firewall` による手動復旧は default-deny inbound と共通です（上記参照）。
+- 有効化するには `config.json` の `network.egress.default_deny_egress` を `true` にします。
+
 ## 5. 設定ファイル (`/etc/loki-protection/config.json`)
 
 ```jsonc
@@ -116,7 +127,8 @@ sudo bash scripts/uninstall.sh
     "egress": {
       "enabled": true,                          // 出口(egress/outbound)監視の有効/無効
       "whitelist_ips": [],                      // 出口通信を許可する宛先（単一IPまたはCIDR）
-      "auto_block": false                        // 未許可宛先への自動遮断（既定false=検知のみ）
+      "auto_block": false,                       // 未許可宛先への自動遮断（既定false=検知のみ）
+      "default_deny_egress": false                // opt-in。trueでegressのdefault-denyを適用（要UFW有効化、要whitelist）
     },
     "default_deny_inbound": false               // opt-in。trueでinboundのdefault-denyを適用（要UFW有効化、要whitelist）
   },
@@ -174,7 +186,7 @@ loki_protection/
   firewall.py          UFW連携コントローラ
   network_monitor.py   モジュールA: ポート監視・inbound/egress検知・自動遮断
   conntrack_backend.py モジュールA: conntrackイベント購読バックエンド（任意・自動フォールバック）
-  default_deny.py       モジュールA: default-deny inbound適用（opt-in・dry-run・自動原状復帰）
+  default_deny.py       モジュールA: default-deny inbound/egress適用（opt-in・dry-run・自動原状復帰）
   integrity_monitor.py モジュールB-1: ファイル整合性監視
   process_monitor.py   モジュールB-2: root権限プロセス監査
 config/config.example.json  設定ファイルのテンプレート

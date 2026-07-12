@@ -45,12 +45,17 @@ class LokiProtectionDaemon:
 
         if self._default_deny.is_enabled():
             applied = self._default_deny.apply()
+            directions_label = "・".join(self._default_deny.enabled_directions())
             self._alert_manager.alert(
-                event_type="default_deny_inbound",
+                event_type="default_deny",
                 severity="low" if applied else "critical",
-                title="Default-deny inbound を適用しました" if applied else "Default-deny inbound の適用をスキップしました",
+                title=(
+                    f"Default-deny ({directions_label}) を適用しました"
+                    if applied
+                    else f"Default-deny ({directions_label}) の適用をスキップしました"
+                ),
                 message=(
-                    "許可された送信元以外からの新規inbound接続を拒否するベースラインを適用しました"
+                    "許可された送信元/宛先以外の新規接続を拒否するベースラインを適用しました"
                     if applied
                     else "セルフロックアウト防止のため適用をスキップしました（ログを確認してください）"
                 ),

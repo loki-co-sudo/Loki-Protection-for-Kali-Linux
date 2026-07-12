@@ -56,6 +56,18 @@ class FirewallController:
         cmd = self._build_cmd(["default", policy, "incoming"])
         return self._run(cmd)
 
+    def allow_out_to(self, ip_or_cidr: str, comment: str = "loki-protection") -> bool:
+        """指定IP/CIDR宛の通信を許可する（default-deny-egress適用時のホワイトリスト用）。"""
+        validated = self._validate_ip_or_network(ip_or_cidr)
+        cmd = self._build_cmd(["allow", "out", "to", validated, "comment", comment])
+        return self._run(cmd)
+
+    def set_default_deny_outgoing(self, deny: bool) -> bool:
+        """UFWのデフォルトoutboundポリシーを変更する（deny=Trueでdefault-deny outgoing）。"""
+        policy = "deny" if deny else "allow"
+        cmd = self._build_cmd(["default", policy, "outgoing"])
+        return self._run(cmd)
+
     def reload(self) -> bool:
         """UFWにルールファイルの変更を再読込させる。"""
         cmd = self._build_cmd(["reload"])

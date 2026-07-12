@@ -19,7 +19,8 @@
     "egress": {
       "enabled": true,
       "whitelist_ips": [],
-      "auto_block": false
+      "auto_block": false,
+      "default_deny_egress": false
     },
     "default_deny_inbound": false
   },

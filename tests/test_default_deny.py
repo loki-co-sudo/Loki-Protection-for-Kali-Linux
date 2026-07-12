@@ -6,17 +6,20 @@ from unittest.mock import MagicMock, patch
 from loki_protection.default_deny import DefaultDenyController
 
 
-def _make_controller(tmp_dir, firewall=None, dry_run=False, **network_overrides):
+def _make_controller(tmp_dir, firewall=None, dry_run=False, egress_overrides=None, **network_overrides):
     firewall = firewall or MagicMock()
     firewall.is_active.return_value = True
     firewall.allow_from.return_value = True
     firewall.set_default_deny_incoming.return_value = True
+    firewall.allow_out_to.return_value = True
+    firewall.set_default_deny_outgoing.return_value = True
 
     config = {
         "network": {
             "whitelist_ips": ["203.0.113.10"],
             "trusted_networks": ["127.0.0.0/8"],
             "default_deny_inbound": True,
+            "egress": {"whitelist_ips": [], "default_deny_egress": False, **(egress_overrides or {})},
             **network_overrides,
         }
     }
@@ -39,6 +42,32 @@ class DefaultDenyDisabledTest(unittest.TestCase):
             self.assertFalse(controller.apply())
             firewall.allow_from.assert_not_called()
             firewall.set_default_deny_incoming.assert_not_called()
+
+
+class DefaultDenyEnabledDirectionsTest(unittest.TestCase):
+    def test_reports_inbound_only(self):
+        with TemporaryDirectory() as tmp:
+            controller, _, _, _ = _make_controller(tmp, default_deny_inbound=True)
+            self.assertEqual(controller.enabled_directions(), ["inbound"])
+
+    def test_reports_egress_only(self):
+        with TemporaryDirectory() as tmp:
+            controller, _, _, _ = _make_controller(
+                tmp, default_deny_inbound=False, egress_overrides={"default_deny_egress": True}
+            )
+            self.assertEqual(controller.enabled_directions(), ["egress"])
+
+    def test_reports_both(self):
+        with TemporaryDirectory() as tmp:
+            controller, _, _, _ = _make_controller(
+                tmp, default_deny_inbound=True, egress_overrides={"default_deny_egress": True}
+            )
+            self.assertEqual(controller.enabled_directions(), ["inbound", "egress"])
+
+    def test_reports_neither_when_disabled(self):
+        with TemporaryDirectory() as tmp:
+            controller, _, _, _ = _make_controller(tmp, default_deny_inbound=False)
+            self.assertEqual(controller.enabled_directions(), [])
 
 
 class DefaultDenySelfLockoutGuardTest(unittest.TestCase):
@@ -189,6 +218,96 @@ class DefaultDenyApplyRestoreTest(unittest.TestCase):
                 self.assertFalse(controller.apply())
             firewall.reload.assert_called_once()
             self.assertFalse((backup_dir / ".applied.json").exists())
+
+
+class DefaultDenyEgressTest(unittest.TestCase):
+    def test_egress_disabled_by_default(self):
+        with TemporaryDirectory() as tmp:
+            controller, firewall, _, _ = _make_controller(
+                tmp, default_deny_inbound=False, egress_overrides={"default_deny_egress": False}
+            )
+            self.assertFalse(controller.is_enabled())
+
+    def test_egress_only_apply_does_not_touch_inbound(self):
+        with TemporaryDirectory() as tmp:
+            controller, firewall, backup_dir, _ = _make_controller(
+                tmp,
+                default_deny_inbound=False,
+                egress_overrides={"whitelist_ips": ["198.51.100.53"], "default_deny_egress": True},
+            )
+            with patch("loki_protection.default_deny.psutil.net_connections", return_value=[]):
+                self.assertTrue(controller.apply())
+
+            firewall.allow_from.assert_not_called()
+            firewall.set_default_deny_incoming.assert_not_called()
+            allowed = {c.args[0] for c in firewall.allow_out_to.call_args_list}
+            # egress.whitelist_ips + whitelist_ips(203.0.113.10) + trusted_networks(127.0.0.0/8)
+            self.assertEqual(allowed, {"198.51.100.53", "203.0.113.10", "127.0.0.0/8"})
+            firewall.set_default_deny_outgoing.assert_called_once_with(True)
+            self.assertTrue((backup_dir / ".applied.json").exists())
+
+    def test_egress_refuses_when_no_allow_destinations(self):
+        with TemporaryDirectory() as tmp:
+            controller, firewall, _, _ = _make_controller(
+                tmp,
+                default_deny_inbound=False,
+                whitelist_ips=[],
+                trusted_networks=[],
+                egress_overrides={"whitelist_ips": [], "default_deny_egress": True},
+            )
+            self.assertFalse(controller.apply())
+            firewall.allow_out_to.assert_not_called()
+            firewall.set_default_deny_outgoing.assert_not_called()
+
+    def test_both_inbound_and_egress_apply_share_single_backup(self):
+        with TemporaryDirectory() as tmp:
+            controller, firewall, backup_dir, ufw_files = _make_controller(
+                tmp,
+                default_deny_inbound=True,
+                egress_overrides={"whitelist_ips": ["198.51.100.53"], "default_deny_egress": True},
+            )
+            with patch("loki_protection.default_deny.psutil.net_connections", return_value=[]):
+                self.assertTrue(controller.apply())
+
+            firewall.set_default_deny_incoming.assert_called_once_with(True)
+            firewall.set_default_deny_outgoing.assert_called_once_with(True)
+            # 単一のバックアップ/マーカーで両方向を管理する
+            self.assertTrue((backup_dir / ".applied.json").exists())
+            for f in ufw_files:
+                self.assertTrue((backup_dir / f.name).exists())
+
+            # 復元も1回で両方向のバックアップを元に戻す
+            for f in ufw_files:
+                f.write_text("# modified\n", encoding="utf-8")
+            self.assertTrue(controller.restore())
+            firewall.reload.assert_called_once()
+            self.assertFalse((backup_dir / ".applied.json").exists())
+
+    def test_preview_includes_egress_commands_when_enabled(self):
+        with TemporaryDirectory() as tmp:
+            controller, _, _, _ = _make_controller(
+                tmp,
+                default_deny_inbound=False,
+                egress_overrides={"default_deny_egress": True},
+            )
+            cmds = controller.preview(egress_ips={"198.51.100.53"})
+            self.assertIn("ufw allow out to 198.51.100.53 comment loki-protection:default-deny-egress-allow", cmds)
+            self.assertEqual(cmds[-1], "ufw default deny outgoing")
+            # inbound無効時はinboundコマンドを含まない
+            self.assertFalse(any("deny incoming" in c for c in cmds))
+
+    def test_dry_run_does_not_apply_egress(self):
+        with TemporaryDirectory() as tmp:
+            controller, firewall, backup_dir, _ = _make_controller(
+                tmp,
+                dry_run=True,
+                default_deny_inbound=False,
+                egress_overrides={"whitelist_ips": ["198.51.100.53"], "default_deny_egress": True},
+            )
+            self.assertTrue(controller.apply())
+            firewall.allow_out_to.assert_not_called()
+            firewall.set_default_deny_outgoing.assert_not_called()
+            self.assertFalse(backup_dir.exists())
 
 
 if __name__ == "__main__":

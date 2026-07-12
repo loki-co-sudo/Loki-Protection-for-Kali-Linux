@@ -44,6 +44,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # 未許可宛先へのoutbound接続をUFWで自動遮断するか。
             # pentest中の正当な外向き通信（Metasploit handler等）を誤って止めないよう既定はfalse（検知のみ）
             "auto_block": False,
+            # T2-2: default-deny egress（既定false、opt-in）。trueの場合、起動時にUFWで
+            # whitelist_ips/trusted_networks/egress.whitelist_ips以外への新規outbound接続を
+            # 拒否するベースラインを適用し、停止時に必ず原状復帰する。DNS等の正常なインター
+            # ネット利用も含めて全て許可制になるため、有効化前に必ずREADMEを確認すること。
+            "default_deny_egress": False,
         },
         # T2-1: default-deny inbound（既定false、opt-in）。trueの場合、起動時にUFWで
         # whitelist_ips/trusted_networks/起動時アクティブSSHセッション元以外からの
