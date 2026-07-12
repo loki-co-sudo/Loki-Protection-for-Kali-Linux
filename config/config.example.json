@@ -49,5 +49,10 @@
   },
   "notification": {
     "enabled": true
+  },
+  "event_export": {
+    "enabled": false,
+    "output_path": "/var/log/loki-protection-events.jsonl",
+    "min_severity": "critical"
   }
 }

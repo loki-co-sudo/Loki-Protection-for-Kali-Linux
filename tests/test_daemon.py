@@ -85,6 +85,29 @@ class DaemonSdNotifyTest(unittest.TestCase):
                 mock_notify.assert_any_call("STOPPING=1")
 
 
+class DaemonEventExportWiringTest(unittest.TestCase):
+    """T4-2: event_export.enabledの設定がAlertManagerのevent_exporterへ反映されること。
+    無効時（既定）は既存挙動が不変であることも併せて確認する。"""
+
+    def test_event_export_disabled_by_default_leaves_exporter_none(self):
+        with TemporaryDirectory() as tmp:
+            marker_path = Path(tmp) / "alive"
+            cfg = _make_config(tmp)
+            daemon = LokiProtectionDaemon(cfg, dry_run=True, crash_marker_path=marker_path)
+            self.assertIsNone(daemon._alert_manager._event_exporter)
+
+    def test_event_export_enabled_wires_exporter_with_configured_output_path(self):
+        with TemporaryDirectory() as tmp:
+            marker_path = Path(tmp) / "alive"
+            export_path = Path(tmp) / "events.jsonl"
+            cfg = _make_config(tmp)
+            cfg["event_export"] = {"enabled": True, "output_path": str(export_path), "min_severity": "critical"}
+            daemon = LokiProtectionDaemon(cfg, dry_run=True, crash_marker_path=marker_path)
+            exporter = daemon._alert_manager._event_exporter
+            self.assertIsNotNone(exporter)
+            self.assertEqual(exporter._output_path, export_path)
+
+
 class DaemonConfigPathWiringTest(unittest.TestCase):
     """T5-3: --config で読み込んだ設定ファイル自身がIntegrityMonitorの監視対象へ渡ること。"""
 

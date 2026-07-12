@@ -11,6 +11,7 @@ from typing import Any
 
 from .alerting import AlertManager
 from .default_deny import DefaultDenyController
+from .event_export import EventExporter
 from .firewall import FirewallController
 from .integrity_monitor import IntegrityMonitor
 from .logging_utils import setup_event_logger
@@ -41,7 +42,9 @@ class LokiProtectionDaemon:
             append_only=config.get("log_append_only", False),
         )
         self._alert_manager = AlertManager(
-            self._logger, notification_enabled=config.get("notification", {}).get("enabled", True)
+            self._logger,
+            notification_enabled=config.get("notification", {}).get("enabled", True),
+            event_exporter=self._build_event_exporter(config),
         )
         self._firewall = FirewallController(logger=self._logger, dry_run=dry_run)
         self._default_deny = DefaultDenyController(
@@ -160,6 +163,17 @@ class LokiProtectionDaemon:
         )
         self._remove_pid_file()
         self._crash_marker.mark_clean_stop()
+
+    @staticmethod
+    def _build_event_exporter(config: dict[str, Any]) -> EventExporter | None:
+        # T4-2: 既定off。外部ツール（ai-edr等）向けのオプトイン出力アダプタ。
+        export_cfg = config.get("event_export", {})
+        if not export_cfg.get("enabled", False):
+            return None
+        return EventExporter(
+            output_path=export_cfg.get("output_path", "/var/log/loki-protection-events.jsonl"),
+            min_severity=export_cfg.get("min_severity", "critical"),
+        )
 
     def _install_signal_handlers(self) -> None:
         def _handler(signum: int, frame: Any) -> None:

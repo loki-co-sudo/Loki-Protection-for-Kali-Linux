@@ -102,6 +102,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "notification": {
         "enabled": True,
     },
+    # T4-2: Loki Hearing (ai-edr) 等の外部ツールが取り込みやすい形でイベントを出力する
+    # オプトイン出力アダプタ（既定false）。既存のメインログ(log_path)とは別ファイルに、
+    # min_severity以上のイベントのみをJSON Lines形式で追記する。
+    # 注意: ai-edr側には現状（このロードマップ策定時点）本アダプタの出力を取り込む
+    # 受け口（ingest API等）は存在しない。ai-edrのcontrol_apiはGUI向けの片方向API
+    # （/status, /pending, /audit/tail, /pending/{id}/approve|deny）であり、外部
+    # イベントの受信には対応していないため、本機能はLoki Protection側の責務（取り込み
+    # やすい形での出力）のみを完結させる。取り込み側の実装は連携先ツールの対応を待つ。
+    "event_export": {
+        "enabled": False,
+        "output_path": "/var/log/loki-protection-events.jsonl",
+        # "info"|"low"|"warning"|"critical"。この重要度以上のイベントのみ出力する
+        "min_severity": "critical",
+    },
 }
 
 

@@ -27,6 +27,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
   - 詳細と副作用の注意は「4. 安全に使うための注意事項」を参照
 - UID 0（root）で新規に起動したプロセスを毎秒監査し、`nc` / `bash` / `python3` などの不審なプロセス名を持つプロセスが root 権限で起動した場合に Critical アラート
 - **相互ホワイトリスト（`process.ignore_paths` / `ignore_cmdline_substrings`, `integrity.ignore_paths`）**: Loki Hearing (ai-edr) 等、同一ホストで併用する正当なroot権限ツールとの誤検知を抑制。詳細は「4. 安全に使うための注意事項」の「Loki Hearing (ai-edr) と併用する場合の推奨設定」を参照
+- **イベント連携アダプタ（`event_export`, 既定 `false`, opt-in）**: 検知イベントをai-edr等の外部ツールが取り込みやすいJSON Lines形式で別ファイルへ出力（Loki側の出力のみ完結。取り込み側の対応は連携先ツール次第）。詳細は「4. 安全に使うための注意事項」の「イベント連携アダプタ」を参照
 - **設定ファイル自体の改ざん検知（`integrity.watch_config_file`, 既定 `true`, opt-out）**: 実際に読み込まれた `config.json` 自体も自動的に整合性監視対象へ加え、想定外の変更を Critical 検知する（`watch_paths` への手動追加は不要）。`protection_mode` を `"restore"`/`"immutable"` にしていれば config.json 自体も予防対象になる（副作用の注意は「4. 安全に使うための注意事項」参照）
 
 ### モジュールC: アラート・通知システム
@@ -178,6 +179,25 @@ Loki Protection はプロセスを kill/quarantine しません（検知して a
 }
 ```
 
+### イベント連携アダプタ（`event_export`, 既定 `false`, opt-in, T4-2）
+
+Loki が検知したイベントを、ai-edr 等の外部ツールが取り込みやすい形（JSON Lines、メインログ
+とは別ファイル）で出力するオプション機能です。
+
+- **現状、ai-edr側には本アダプタの出力を取り込む受け口（ingest API等）は存在しません。** ai-edr の
+  `control_api` はループバック限定・Bearerトークン認証というROADMAP記載の想定通りの実装ですが、
+  実体は GUI（Tauriアプリ）向けの片方向API（`GET /status`, `GET /pending`, `GET /audit/tail`,
+  `POST /pending/{id}/approve|deny`）であり、外部イベントの受信には対応していません。そのため
+  本アダプタは **Loki Protection側の責務（取り込みやすい形で出力すること）のみ** を完結させます。
+  ai-edr等の取り込み側の実装は、それぞれのツール側の対応を待ってください。
+- 有効化すると、`event_export.min_severity`（既定 `"critical"`）以上のイベントのみを
+  `event_export.output_path`（既定 `/var/log/loki-protection-events.jsonl`）へ1行1JSONで追記します。
+  メインログ（`log_path`）と同じJSON Lines契約に従うため、`jq`や外部ツールでそのまま読み込めます。
+- 連携出力の書き込みに失敗しても（ディスク容量枯渇等）警告ログを出すのみで、メインログ・
+  デスクトップ通知・デーモン自体には一切影響しません。
+- **メインログ（`RotatingFileHandler`使用）と異なり、この出力ファイル自体にはローテーション機能がありません。** 既定では `min_severity: "critical"` のみを出力するため増加量は少ない想定ですが、長期運用する場合はローテーション（`logrotate` 等）の設定は利用側の責任になります。
+- 有効化するには `config.json` の `event_export.enabled` を `true` にします。
+
 ## 5. 設定ファイル (`/etc/loki-protection/config.json`)
 
 ```jsonc
@@ -217,7 +237,12 @@ Loki Protection はプロセスを kill/quarantine しません（検知して a
     "ignore_paths": [],                         // ai-edr等の実行ファイルパス（前方一致）を除外
     "ignore_cmdline_substrings": []              // cmdlineへの部分一致で除外（例: "ai-edr"）
   },
-  "notification": { "enabled": true }
+  "notification": { "enabled": true },
+  "event_export": {
+    "enabled": false,                           // opt-in。trueでai-edr等向けのJSON Lines出力を有効化
+    "output_path": "/var/log/loki-protection-events.jsonl",
+    "min_severity": "critical"                  // "info"|"low"|"warning"|"critical"。この重要度以上のみ出力
+  }
 }
 ```
 
@@ -293,6 +318,7 @@ loki_protection/
   config.py            設定の読み込み/保存
   logging_utils.py     JSON構造化ログ
   alerting.py          デスクトップ通知 + ログ出力
+  event_export.py       外部ツール（ai-edr等）向けのオプトインJSON Lines出力アダプタ
   firewall.py          UFW連携コントローラ
   network_monitor.py   モジュールA: ポート監視・inbound/egress検知・自動遮断
   conntrack_backend.py モジュールA: conntrackイベント購読バックエンド（任意・自動フォールバック）

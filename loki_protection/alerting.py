@@ -6,6 +6,7 @@ import logging
 import subprocess
 from typing import Any
 
+from .event_export import EventExporter
 from .logging_utils import log_event
 
 # severity -> notify-send の urgency / アイコン
@@ -20,9 +21,17 @@ _URGENCY_MAP = {
 class AlertManager:
     """検知イベントの通知（デスクトップ通知＋JSONログ）を一元管理する。"""
 
-    def __init__(self, logger: logging.Logger, notification_enabled: bool = True) -> None:
+    def __init__(
+        self,
+        logger: logging.Logger,
+        notification_enabled: bool = True,
+        event_exporter: EventExporter | None = None,
+    ) -> None:
         self._logger = logger
         self._notification_enabled = notification_enabled
+        # T4-2: 外部ツール（ai-edr等）向けのオプトイン出力先。既定None（無効）で、
+        # 既存の挙動（メインログ・デスクトップ通知）には一切影響しない。
+        self._event_exporter = event_exporter
         self._graphical_target: tuple[int, str, str] | None = None
         self._graphical_target_resolved = False
 
@@ -39,6 +48,13 @@ class AlertManager:
             log_event(self._logger, event_type, severity, full_details)
         except Exception:
             pass
+
+        if self._event_exporter is not None:
+            try:
+                self._event_exporter.export(event_type, severity, full_details)
+            except Exception:
+                # 連携出力の失敗でデーモンを落とさない（メインログへの記録は既に完了している）
+                pass
 
         if self._notification_enabled and severity != "info":
             try:

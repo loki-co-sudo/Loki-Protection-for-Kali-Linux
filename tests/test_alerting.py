@@ -1,6 +1,6 @@
 import logging
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from loki_protection.alerting import AlertManager
 
@@ -39,6 +39,36 @@ class AlertManagerTest(unittest.TestCase):
         with patch("loki_protection.alerting.subprocess.run", side_effect=FileNotFoundError("no loginctl")):
             result = alert._resolve_graphical_session()
             self.assertIsNone(result)
+
+
+class AlertManagerEventExportTest(unittest.TestCase):
+    """T4-2: event_exporterが指定された場合のみアラートが外部連携出力へ渡ること。"""
+
+    def setUp(self):
+        self.logger = logging.getLogger("test_alerting_export")
+        self.logger.handlers.clear()
+
+    def test_event_exporter_none_by_default_does_not_change_existing_behavior(self):
+        # 連携無効時（既定）の既存挙動が不変であることの回帰確認
+        alert = AlertManager(self.logger, notification_enabled=False)
+        alert.alert("test_event", "critical", "title", "message")  # 例外を出さないこと
+
+    def test_event_exporter_receives_alert_when_configured(self):
+        exporter = MagicMock()
+        alert = AlertManager(self.logger, notification_enabled=False, event_exporter=exporter)
+        alert.alert("unknown_inbound_connection", "critical", "title", "msg", details={"remote_ip": "203.0.113.1"})
+
+        exporter.export.assert_called_once()
+        args = exporter.export.call_args.args
+        self.assertEqual(args[0], "unknown_inbound_connection")
+        self.assertEqual(args[1], "critical")
+        self.assertEqual(args[2]["remote_ip"], "203.0.113.1")
+
+    def test_event_exporter_failure_does_not_raise(self):
+        exporter = MagicMock()
+        exporter.export.side_effect = RuntimeError("boom")
+        alert = AlertManager(self.logger, notification_enabled=False, event_exporter=exporter)
+        alert.alert("test_event", "critical", "title", "message")  # 例外が外に漏れないこと
 
 
 if __name__ == "__main__":
