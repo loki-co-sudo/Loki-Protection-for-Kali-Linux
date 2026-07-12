@@ -336,3 +336,23 @@ bind/reverseシェルを起動し、実OSのUFW・conntrack・chattr操作まで
 （ROADMAP T6-1が本来想定する「隔離環境での自動再現」）は、この開発環境にroot権限で
 稼働できる実機が無いため行えていません。CI等、より実機に近い環境が用意できた場合は、
 Docker/VM上での実プロセス（実際の`nc`リスナー等）を使った検証に拡張することを推奨します。
+
+### 誤検知（false positive）の回帰スイート（T6-2）
+
+`tests/test_false_positive_regressions.py` に、正当な pentest 操作（Metasploit、nmap、
+自分のSSH）で誤爆しないことを固定化するテストがあります。
+
+- **自分のSSH**: 起動時のアクティブSSHセッション保護（`protect_active_ssh_sessions_on_start`）、
+  および `whitelist_ips` に明示登録した管理用IPのどちらでも、セルフロックアウトが起きないこと
+- **nmap**: `trusted_networks`/`whitelist_ips` に登録済みの監査元ホストから複数ポートへの
+  スキャンを受けても誤遮断しないこと
+- **Metasploit**: `egress.whitelist_ips` に登録した自分のハンドラ（C2インフラ）宛の通信は
+  検知自体が発生しないこと。**未登録の場合でも `egress.auto_block` の既定値 `false` により、
+  検知（可視化）はするが接続そのものは妨げないこと**（この既定値は「pentest中の正当な外向き
+  通信を誤って止めない」ための意図的な設計であり、誤検知ではありません）
+
+**方針**: 「正当」の判定根拠は常に Loki が持つ信頼メカニズム（`trusted_networks` /
+`whitelist_ips` / `egress.whitelist_ips` / 起動時アクティブSSHセッション保護）のみです。
+通信内容の振る舞いから「無害そうだ」と推測して検知そのものを黙らせるテストは意図的に
+含めていません（それは検知ロジックの後退であり、T4-1で修正した `ignore_cmdline_substrings`
+のベア文字列評価回避策と同種の失敗パターンになるため）。
