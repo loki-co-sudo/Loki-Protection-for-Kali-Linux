@@ -1,0 +1,39 @@
+{
+  "scan_interval_sec": 1,
+  "log_path": "/var/log/loki-protection.log",
+  "pid_file": "/run/loki-protection.pid",
+  "network": {
+    "enabled": true,
+    "whitelist_ips": [
+      "203.0.113.10"
+    ],
+    "trusted_networks": [
+      "127.0.0.0/8",
+      "::1/128"
+    ],
+    "monitored_ports_exclude": [22],
+    "auto_block": true,
+    "protect_active_ssh_sessions_on_start": true,
+    "block_cooldown_sec": 300
+  },
+  "integrity": {
+    "enabled": true,
+    "watch_paths": [
+      "/etc/passwd",
+      "/etc/shadow",
+      "/root/.ssh"
+    ]
+  },
+  "process": {
+    "enabled": true,
+    "suspicious_names": [
+      "nc", "ncat", "netcat", "socat", "bash", "sh", "dash", "zsh",
+      "perl", "python", "python3", "ruby", "php", "telnet"
+    ],
+    "log_all_root_spawns": true,
+    "alert_on_suspicious_only": true
+  },
+  "notification": {
+    "enabled": true
+  }
+}

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loki-protection"
+version = "0.1.0"
+description = "Kali Linux 向け自己防衛特化型セキュリティデーモン（逆ハッキング・不正プロセス検知/防御）"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = [
+    "psutil>=5.9",
+    "watchdog>=3.0",
+]
+
+[project.scripts]
+loki-protection = "loki_protection.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["loki_protection*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

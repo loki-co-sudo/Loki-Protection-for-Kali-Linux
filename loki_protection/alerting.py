@@ -1,0 +1,114 @@
+"""デスクトップ通知(notify-send)とローカルログ出力を統括するアラートモジュール。"""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+from typing import Any
+
+from .logging_utils import log_event
+
+# severity -> notify-send の urgency / アイコン
+_URGENCY_MAP = {
+    "info": ("low", "dialog-information"),
+    "low": ("normal", "dialog-information"),
+    "warning": ("normal", "dialog-warning"),
+    "critical": ("critical", "dialog-error"),
+}
+
+
+class AlertManager:
+    """検知イベントの通知（デスクトップ通知＋JSONログ）を一元管理する。"""
+
+    def __init__(self, logger: logging.Logger, notification_enabled: bool = True) -> None:
+        self._logger = logger
+        self._notification_enabled = notification_enabled
+        self._graphical_target: tuple[int, str, str] | None = None
+        self._graphical_target_resolved = False
+
+    def alert(self, event_type: str, severity: str, title: str, message: str, details: dict[str, Any] | None = None) -> None:
+        """イベントをログに記録し、必要であればデスクトップ通知を送る。
+
+        severity: "info" | "low" | "warning" | "critical"
+        """
+        full_details = dict(details or {})
+        full_details.setdefault("title", title)
+        full_details.setdefault("message", message)
+
+        try:
+            log_event(self._logger, event_type, severity, full_details)
+        except Exception:
+            pass
+
+        if self._notification_enabled and severity != "info":
+            try:
+                self._desktop_notify(title, message, severity)
+            except Exception:
+                # 通知の失敗はデーモンの停止理由にしない
+                pass
+
+    def _desktop_notify(self, title: str, message: str, severity: str) -> None:
+        urgency, icon = _URGENCY_MAP.get(severity, _URGENCY_MAP["warning"])
+        target = self._resolve_graphical_session()
+
+        base_cmd = ["notify-send", "-u", urgency, "-i", icon, "-a", "Loki Protection", title, message]
+
+        if target is None:
+            # グラフィカルセッションが見つからない場合（ヘッドレス等）は現在のユーザーで直接試みる
+            subprocess.run(base_cmd, check=False, timeout=5, capture_output=True)
+            return
+
+        uid, user, display = target
+        cmd = ["sudo", "-u", user, "env", f"DISPLAY={display}",
+               f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", *base_cmd]
+        subprocess.run(cmd, check=False, timeout=5, capture_output=True)
+
+    def _resolve_graphical_session(self) -> tuple[int, str, str] | None:
+        """root デーモンから、ログイン中のデスクトップユーザーのセッション情報を推定する。
+
+        loginctl でアクティブなグラフィカルセッションを探し、(uid, ユーザー名, DISPLAY) を返す。
+        見つからない/失敗した場合は None（結果はプロセス寿命中キャッシュする）。
+        """
+        if self._graphical_target_resolved:
+            return self._graphical_target
+
+        self._graphical_target_resolved = True
+        try:
+            result = subprocess.run(
+                ["loginctl", "list-sessions", "--no-legend"],
+                check=False, timeout=5, capture_output=True, text=True,
+            )
+            for line in result.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                session_id = parts[0]
+                user = parts[2]
+
+                show = subprocess.run(
+                    ["loginctl", "show-session", session_id, "-p", "Type", "-p", "Active", "-p", "Display"],
+                    check=False, timeout=5, capture_output=True, text=True,
+                )
+                props = dict(
+                    line.split("=", 1) for line in show.stdout.splitlines() if "=" in line
+                )
+                if props.get("Active") != "yes":
+                    continue
+                session_type = props.get("Type", "")
+                if session_type not in ("x11", "wayland"):
+                    continue
+
+                uid_result = subprocess.run(
+                    ["id", "-u", user], check=False, timeout=5, capture_output=True, text=True
+                )
+                if uid_result.returncode != 0:
+                    continue
+                uid = int(uid_result.stdout.strip())
+                display = props.get("Display") or ":0"
+                self._graphical_target = (uid, user, display)
+                return self._graphical_target
+        except Exception:
+            pass
+
+        self._graphical_target = None
+        return None

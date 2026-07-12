@@ -1,0 +1,239 @@
+"""Loki Protection CLI エントリポイント。"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from . import __version__
+from .config import DEFAULT_CONFIG_PATH, init_default_config, load_config, save_config
+from .daemon import LokiProtectionDaemon
+from .firewall import FirewallController, FirewallError
+
+_SYSTEMD_UNIT_NAME = "loki-protection.service"
+_PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="loki-protection", description="Loki Protection for Kali Linux")
+    parser.add_argument("--version", action="version", version=f"loki-protection {__version__}")
+    parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="設定ファイルのパス")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="デーモンをフォアグラウンドで起動する")
+    p_run.add_argument("--dry-run", action="store_true", help="UFWコマンドを実行せずログのみ出力する")
+
+    sub.add_parser("init-config", help="デフォルト設定ファイルを作成する")
+
+    sub.add_parser("status", help="デーモンの稼働状況を表示する")
+
+    p_block = sub.add_parser("block", help="指定IPを即座にUFWで遮断する")
+    p_block.add_argument("ip")
+    p_block.add_argument("--dry-run", action="store_true")
+
+    p_unblock = sub.add_parser("unblock", help="指定IPの遮断を解除する")
+    p_unblock.add_argument("ip")
+    p_unblock.add_argument("--dry-run", action="store_true")
+
+    p_wl = sub.add_parser("whitelist", help="ホワイトリストIPを管理する")
+    wl_sub = p_wl.add_subparsers(dest="wl_command", required=True)
+    p_wl_add = wl_sub.add_parser("add")
+    p_wl_add.add_argument("ip")
+    p_wl_rm = wl_sub.add_parser("remove")
+    p_wl_rm.add_argument("ip")
+    wl_sub.add_parser("list")
+
+    sub.add_parser("test-notify", help="デスクトップ通知の動作確認を行う")
+
+    sub.add_parser("install-service", help="systemdサービスとして登録する（要root）")
+    sub.add_parser("uninstall-service", help="systemdサービス登録を解除する（要root）")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "init-config":
+            return _cmd_init_config(args)
+        if args.command == "run":
+            return _cmd_run(args)
+        if args.command == "status":
+            return _cmd_status(args)
+        if args.command == "block":
+            return _cmd_block(args)
+        if args.command == "unblock":
+            return _cmd_unblock(args)
+        if args.command == "whitelist":
+            return _cmd_whitelist(args)
+        if args.command == "test-notify":
+            return _cmd_test_notify(args)
+        if args.command == "install-service":
+            return _cmd_install_service(args)
+        if args.command == "uninstall-service":
+            return _cmd_uninstall_service(args)
+    except ValueError as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        return 1
+
+    parser.print_help()
+    return 1
+
+
+def _cmd_init_config(args: argparse.Namespace) -> int:
+    path = init_default_config(args.config)
+    print(f"設定ファイルを作成しました: {path}")
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    daemon = LokiProtectionDaemon(config, dry_run=args.dry_run)
+    daemon.start(foreground=True)
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    pid_path = Path(config.get("pid_file", "/run/loki-protection.pid"))
+    if not pid_path.exists():
+        print("Loki Protection は停止しています（PIDファイルが見つかりません）")
+        return 1
+
+    pid_text = pid_path.read_text(encoding="utf-8").strip()
+    try:
+        pid = int(pid_text)
+    except ValueError:
+        print(f"PIDファイルの内容が不正です: {pid_text}")
+        return 1
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        print(f"Loki Protection は停止しています（PID {pid} は存在しません。PIDファイルが残留しています）")
+        return 1
+    except PermissionError:
+        print(f"Loki Protection は稼働中です (PID {pid})")
+        return 0
+
+    print(f"Loki Protection は稼働中です (PID {pid})")
+    return 0
+
+
+def _cmd_block(args: argparse.Namespace) -> int:
+    fw = FirewallController(dry_run=args.dry_run)
+    try:
+        ok = fw.block_ip(args.ip, comment="loki-protection:manual")
+    except FirewallError as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        return 1
+    print(f"{args.ip} を遮断しました" if ok else f"{args.ip} の遮断に失敗しました")
+    return 0 if ok else 1
+
+
+def _cmd_unblock(args: argparse.Namespace) -> int:
+    fw = FirewallController(dry_run=args.dry_run)
+    try:
+        ok = fw.unblock_ip(args.ip)
+    except FirewallError as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        return 1
+    print(f"{args.ip} の遮断を解除しました" if ok else f"{args.ip} の解除に失敗しました")
+    return 0 if ok else 1
+
+
+def _cmd_whitelist(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    whitelist: list[str] = config.setdefault("network", {}).setdefault("whitelist_ips", [])
+
+    if args.wl_command == "list":
+        if not whitelist:
+            print("ホワイトリストは空です")
+        for ip in whitelist:
+            print(ip)
+        return 0
+
+    if args.wl_command == "add":
+        try:
+            ipaddress.ip_network(args.ip, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"不正なIP/CIDRです: {args.ip}") from exc
+        if args.ip not in whitelist:
+            whitelist.append(args.ip)
+            save_config(args.config, config)
+        print(f"{args.ip} をホワイトリストに追加しました")
+        return 0
+
+    if args.wl_command == "remove":
+        if args.ip in whitelist:
+            whitelist.remove(args.ip)
+            save_config(args.config, config)
+            print(f"{args.ip} をホワイトリストから削除しました")
+        else:
+            print(f"{args.ip} はホワイトリストにありません")
+        return 0
+
+    return 1
+
+
+def _cmd_test_notify(args: argparse.Namespace) -> int:
+    from .alerting import AlertManager
+    from .logging_utils import setup_event_logger
+
+    config = load_config(args.config)
+    logger = setup_event_logger(config.get("log_path", "/var/log/loki-protection.log"))
+    alert = AlertManager(logger, notification_enabled=True)
+    alert.alert(
+        event_type="test_notify",
+        severity="critical",
+        title="Loki Protection テスト通知",
+        message="この通知が表示されれば、デスクトップ通知は正常に動作しています。",
+    )
+    print("テスト通知を送信しました（ログも確認してください）")
+    return 0
+
+
+def _cmd_install_service(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("root権限で実行してください（例: sudo loki-protection install-service）", file=sys.stderr)
+        return 1
+
+    init_default_config(args.config)
+
+    unit_src = _PACKAGE_ROOT / "systemd" / _SYSTEMD_UNIT_NAME
+    unit_dst = Path("/etc/systemd/system") / _SYSTEMD_UNIT_NAME
+    if not unit_src.exists():
+        print(f"systemdユニットファイルが見つかりません: {unit_src}", file=sys.stderr)
+        return 1
+
+    unit_dst.write_text(unit_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    subprocess.run(["systemctl", "enable", _SYSTEMD_UNIT_NAME], check=False)
+    print(f"{_SYSTEMD_UNIT_NAME} を登録しました。起動するには: sudo systemctl start {_SYSTEMD_UNIT_NAME}")
+    return 0
+
+
+def _cmd_uninstall_service(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        print("root権限で実行してください（例: sudo loki-protection uninstall-service）", file=sys.stderr)
+        return 1
+
+    subprocess.run(["systemctl", "stop", _SYSTEMD_UNIT_NAME], check=False)
+    subprocess.run(["systemctl", "disable", _SYSTEMD_UNIT_NAME], check=False)
+    unit_dst = Path("/etc/systemd/system") / _SYSTEMD_UNIT_NAME
+    unit_dst.unlink(missing_ok=True)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    print(f"{_SYSTEMD_UNIT_NAME} の登録を解除しました")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

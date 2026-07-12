@@ -1,0 +1,81 @@
+"""UFW (Uncomplicated Firewall) と連携し、不正なIPを遮断/解除するコントローラー。"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import os
+import shutil
+import subprocess
+
+
+class FirewallError(Exception):
+    pass
+
+
+class FirewallController:
+    """UFW を操作して IP アドレスのブロック/アンブロックを行う。
+
+    dry_run=True の場合、実際にはコマンドを実行せずログ記録のみ行う
+    （root権限が無い環境でのテスト・検証用）。
+    """
+
+    def __init__(self, logger: logging.Logger | None = None, dry_run: bool = False) -> None:
+        self._logger = logger
+        self._dry_run = dry_run
+        self._ufw_path = shutil.which("ufw")
+
+    def is_available(self) -> bool:
+        return self._ufw_path is not None
+
+    def block_ip(self, ip: str, comment: str = "loki-protection") -> bool:
+        """指定IPからの通信を最優先ルールで拒否する。成功したら True。
+
+        IPアドレスとして不正な文字列は ipaddress.ip_address() の検証で弾かれ、
+        シェルインジェクションの余地なく subprocess にリスト引数として渡される。
+        """
+        validated = self._validate_ip(ip)
+        cmd = self._build_cmd(["insert", "1", "deny", "from", validated, "to", "any", "comment", comment])
+        return self._run(cmd)
+
+    def unblock_ip(self, ip: str) -> bool:
+        """指定IPに対する deny ルールを削除する。"""
+        validated = self._validate_ip(ip)
+        cmd = self._build_cmd(["delete", "deny", "from", validated, "to", "any"])
+        return self._run(cmd)
+
+    def _validate_ip(self, ip: str) -> str:
+        try:
+            return str(ipaddress.ip_address(ip))
+        except ValueError as exc:
+            raise FirewallError(f"不正なIPアドレスです: {ip!r}") from exc
+
+    def _build_cmd(self, args: list[str]) -> list[str]:
+        if self._ufw_path is None and not self._dry_run:
+            raise FirewallError("ufw コマンドが見つかりません。インストールされているか確認してください。")
+        base = [self._ufw_path or "ufw", *args]
+        if os.geteuid() != 0:
+            return ["sudo", *base]
+        return base
+
+    def _run(self, cmd: list[str]) -> bool:
+        if self._dry_run:
+            self._log_info(f"[dry-run] コマンドを実行せずスキップ: {' '.join(cmd)}")
+            return True
+        try:
+            result = subprocess.run(cmd, check=False, timeout=10, capture_output=True, text=True)
+            if result.returncode != 0:
+                self._log_warning(f"ufw コマンドが失敗しました: {' '.join(cmd)} -> {result.stderr.strip()}")
+                return False
+            return True
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            self._log_warning(f"ufw コマンドの実行中にエラー: {exc}")
+            return False
+
+    def _log_info(self, msg: str) -> None:
+        if self._logger:
+            self._logger.info(msg)
+
+    def _log_warning(self, msg: str) -> None:
+        if self._logger:
+            self._logger.warning(msg)

@@ -1,0 +1,16 @@
+[Unit]
+Description=Loki Protection for Kali Linux - self-defense security daemon
+After=network.target ufw.service
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/loki-protection run --config /etc/loki-protection/config.json
+Restart=on-failure
+RestartSec=5
+User=root
+# root権限が必須（ネットワーク接続情報取得・UFW操作・/etc/shadow監視のため）
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,213 @@
+"""モジュールA: リスニングポート監視と、未知IPからのInbound接続への能動防御。"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import threading
+import time
+from typing import Any
+
+import psutil
+
+from .alerting import AlertManager
+from .firewall import FirewallController, FirewallError
+
+_IpOrNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+class NetworkMonitor(threading.Thread):
+    def __init__(
+        self,
+        config: dict[str, Any],
+        alert_manager: AlertManager,
+        firewall: FirewallController,
+        stop_event: threading.Event,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        super().__init__(name="NetworkMonitor", daemon=True)
+        self._cfg = config.get("network", {})
+        self._interval = config.get("scan_interval_sec", 1)
+        self._alert = alert_manager
+        self._firewall = firewall
+        self._stop_event = stop_event
+        self._logger = logger
+
+        self._exclude_ports = set(self._cfg.get("monitored_ports_exclude", []))
+        self._trusted_networks: list[_IpOrNetwork] = self._build_networks(
+            list(self._cfg.get("whitelist_ips", [])) + list(self._cfg.get("trusted_networks", []))
+        )
+        self._protected_ips: set[str] = set()
+
+        self._prev_listen_ports: set[int] = set()
+        self._handled_established: set[tuple[str, int, int]] = set()
+        self._last_action_time: dict[str, float] = {}
+        self._block_cooldown = self._cfg.get("block_cooldown_sec", 300)
+        self._auto_block = self._cfg.get("auto_block", True)
+        self._baseline_done = False
+        self._psutil_warned = False
+
+    @staticmethod
+    def _build_networks(entries: list[str]) -> list[_IpOrNetwork]:
+        networks: list[_IpOrNetwork] = []
+        for entry in entries:
+            try:
+                networks.append(ipaddress.ip_network(entry, strict=False))
+            except ValueError:
+                continue
+        return networks
+
+    def _is_trusted(self, ip: str) -> bool:
+        if ip in self._protected_ips:
+            return True
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        return any(addr in net for net in self._trusted_networks)
+
+    def _protect_active_ssh_sessions(self) -> None:
+        if not self._cfg.get("protect_active_ssh_sessions_on_start", True):
+            return
+        try:
+            for conn in psutil.net_connections(kind="inet"):
+                if conn.status == psutil.CONN_ESTABLISHED and conn.laddr and conn.raddr:
+                    if conn.laddr.port == 22:
+                        self._protected_ips.add(conn.raddr.ip)
+        except (psutil.AccessDenied, PermissionError):
+            pass
+        if self._protected_ips and self._logger:
+            self._logger.info(
+                f"起動時のアクティブSSHセッション元IPを保護対象に追加しました: {sorted(self._protected_ips)}"
+            )
+
+    def run(self) -> None:
+        self._protect_active_ssh_sessions()
+        while not self._stop_event.is_set():
+            try:
+                self._scan()
+            except (psutil.AccessDenied, PermissionError):
+                if not self._psutil_warned:
+                    self._psutil_warned = True
+                    if self._logger:
+                        self._logger.warning(
+                            "ネットワーク接続情報の取得に必要な権限がありません。root権限で実行してください。"
+                        )
+            except Exception as exc:  # 監視ループはどんな例外でも継続する
+                if self._logger:
+                    self._logger.warning(f"NetworkMonitor でエラーが発生しましたが継続します: {exc}")
+            self._stop_event.wait(self._interval)
+
+    def _scan(self) -> None:
+        conns = psutil.net_connections(kind="inet")
+
+        current_listen_ports: set[int] = set()
+        current_established: set[tuple[str, int, int]] = set()
+
+        for conn in conns:
+            if conn.status == psutil.CONN_LISTEN and conn.laddr:
+                current_listen_ports.add(conn.laddr.port)
+            elif conn.status == psutil.CONN_ESTABLISHED and conn.laddr and conn.raddr:
+                current_established.add((conn.raddr.ip, conn.raddr.port, conn.laddr.port))
+
+        if not self._baseline_done:
+            # 起動直後に既に開いているポート/接続は正常な既存状態として扱い、通知しない
+            self._prev_listen_ports = current_listen_ports
+            self._handled_established = set(current_established)
+            self._baseline_done = True
+            return
+
+        new_ports = current_listen_ports - self._prev_listen_ports
+        for port in new_ports:
+            if port in self._exclude_ports:
+                continue
+            self._on_new_listen_port(port, conns)
+        self._prev_listen_ports = current_listen_ports
+
+        new_established = current_established - self._handled_established
+        for raddr_ip, raddr_port, laddr_port in new_established:
+            if laddr_port not in current_listen_ports and laddr_port not in self._prev_listen_ports:
+                # 自ホストが接続を待ち受けているポートでなければ Inbound ではなく Outbound とみなす
+                continue
+            self._on_inbound_connection(raddr_ip, raddr_port, laddr_port, conns)
+        # 消えた接続はメモリ節約のため追跡対象から外す
+        self._handled_established = current_established
+
+    def _on_new_listen_port(self, port: int, conns: list) -> None:
+        proc_name = "unknown"
+        pid = None
+        for c in conns:
+            if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port and c.pid:
+                pid = c.pid
+                proc_name = self._safe_proc_name(c.pid)
+                break
+        self._alert.alert(
+            event_type="new_listen_port",
+            severity="low",
+            title="新規リスニングポート検知",
+            message=f"ポート {port} が新たに開かれました (プロセス: {proc_name}, PID: {pid})",
+            details={"port": port, "pid": pid, "process": proc_name},
+        )
+
+    def _on_inbound_connection(self, ip: str, remote_port: int, local_port: int, conns: list) -> None:
+        if self._is_trusted(ip):
+            return
+
+        now = time.monotonic()
+        last = self._last_action_time.get(ip)
+        if last is not None and (now - last) < self._block_cooldown:
+            return
+        self._last_action_time[ip] = now
+
+        pid = None
+        proc_name = "unknown"
+        for c in conns:
+            if c.status == psutil.CONN_ESTABLISHED and c.laddr and c.laddr.port == local_port and c.raddr and c.raddr.ip == ip:
+                pid = c.pid
+                proc_name = self._safe_proc_name(c.pid)
+                break
+
+        blocked = False
+        block_error = None
+        if self._auto_block:
+            try:
+                blocked = self._firewall.block_ip(ip, comment="loki-protection:auto-block")
+            except FirewallError as exc:
+                block_error = str(exc)
+
+        if blocked:
+            title = "⚠️ 未知の接続を遮断"
+            message = f"IP: {ip} からの接続 (ポート {local_port}) を拒否しました"
+        elif self._auto_block:
+            title = "⚠️ 未知の接続を検知（遮断失敗）"
+            message = f"IP: {ip} からの接続 (ポート {local_port}) を検知しましたが遮断に失敗しました" + (
+                f" ({block_error})" if block_error else ""
+            )
+        else:
+            title = "⚠️ 未知の接続を検知"
+            message = f"IP: {ip} からの接続 (ポート {local_port}) を検知しました（自動遮断は無効です）"
+
+        self._alert.alert(
+            event_type="unknown_inbound_connection",
+            severity="critical",
+            title=title,
+            message=message,
+            details={
+                "remote_ip": ip,
+                "remote_port": remote_port,
+                "local_port": local_port,
+                "pid": pid,
+                "process": proc_name,
+                "blocked": blocked,
+                "auto_block_enabled": self._auto_block,
+            },
+        )
+
+    @staticmethod
+    def _safe_proc_name(pid: int | None) -> str:
+        if not pid:
+            return "unknown"
+        try:
+            return psutil.Process(pid).name()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            return "unknown"

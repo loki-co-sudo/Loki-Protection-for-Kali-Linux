@@ -1,0 +1,106 @@
+"""設定ファイル (config.json) の読み込み・保存・デフォルト値管理。"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG_PATH = "/etc/loki-protection/config.json"
+
+# デフォルト設定。ユーザー設定は deep-merge されるため、
+# ここに無いキーを config.json に書いても無視されず保持される。
+DEFAULT_CONFIG: dict[str, Any] = {
+    "scan_interval_sec": 1,
+    "log_path": "/var/log/loki-protection.log",
+    "pid_file": "/run/loki-protection.pid",
+    "network": {
+        "enabled": True,
+        # 接続を許可するターゲットIP（単一IPまたはCIDR表記）
+        "whitelist_ips": [],
+        # 常に信頼するネットワーク（デフォルトはループバックのみ）
+        "trusted_networks": ["127.0.0.0/8", "::1/128"],
+        # 新規ポート開放の監視から除外するポート（SSHは常時開いているため既定で除外）
+        "monitored_ports_exclude": [22],
+        # ホワイトリスト外IPからのInbound接続を検知した際にUFWで自動遮断するか
+        "auto_block": True,
+        # 起動時点で確立済みのSSHセッション元IPを自動的に保護し、自己ロックアウトを防ぐ
+        "protect_active_ssh_sessions_on_start": True,
+        # 同一IPへの再遮断・再アラートを抑制するクールダウン秒数
+        "block_cooldown_sec": 300,
+    },
+    "integrity": {
+        "enabled": True,
+        "watch_paths": ["/etc/passwd", "/etc/shadow", "/root/.ssh"],
+    },
+    "process": {
+        "enabled": True,
+        # root権限で起動した際に特に警戒するプロセス名
+        "suspicious_names": [
+            "nc", "ncat", "netcat", "socat", "bash", "sh", "dash", "zsh",
+            "perl", "python", "python3", "ruby", "php", "telnet",
+        ],
+        # root権限プロセスの起動を全て監査ログに残すか
+        "log_all_root_spawns": True,
+        # デスクトップ通知は suspicious_names に一致した場合のみ発報するか
+        "alert_on_suspicious_only": True,
+    },
+    "notification": {
+        "enabled": True,
+    },
+}
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """override の値を base に再帰的にマージした新しい dict を返す。"""
+    result = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """設定ファイルを読み込み、デフォルト値とマージして返す。
+
+    ファイルが存在しない場合はデフォルト設定をそのまま返す（新規作成はしない）。
+    JSONとして壊れている場合は ValueError を送出する。
+    """
+    config_path = Path(path)
+    if not config_path.exists():
+        return copy.deepcopy(DEFAULT_CONFIG)
+
+    try:
+        with config_path.open("r", encoding="utf-8") as f:
+            user_config = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"設定ファイルの解析に失敗しました: {config_path} ({exc})") from exc
+
+    if not isinstance(user_config, dict):
+        raise ValueError(f"設定ファイルの形式が不正です（オブジェクトである必要があります）: {config_path}")
+
+    return _deep_merge(DEFAULT_CONFIG, user_config)
+
+
+def save_config(path: str | os.PathLike[str], config: dict[str, Any]) -> None:
+    """設定を JSON ファイルとして保存する。親ディレクトリが無ければ作成する。"""
+    config_path = Path(path)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = config_path.with_suffix(config_path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    tmp_path.replace(config_path)
+
+
+def init_default_config(path: str | os.PathLike[str], force: bool = False) -> Path:
+    """デフォルト設定ファイルを新規作成する。既に存在する場合は force=True でなければ何もしない。"""
+    config_path = Path(path)
+    if config_path.exists() and not force:
+        return config_path
+    save_config(config_path, DEFAULT_CONFIG)
+    return config_path

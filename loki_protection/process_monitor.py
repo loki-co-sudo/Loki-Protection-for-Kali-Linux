@@ -1,0 +1,116 @@
+"""モジュールB-2: root権限で新規に起動したプロセスの監査・不審プロセス検知。"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from typing import Any
+
+import psutil
+
+from .alerting import AlertManager
+
+
+class ProcessMonitor(threading.Thread):
+    def __init__(
+        self,
+        config: dict[str, Any],
+        alert_manager: AlertManager,
+        stop_event: threading.Event,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        super().__init__(name="ProcessMonitor", daemon=True)
+        self._cfg = config.get("process", {})
+        self._interval = config.get("scan_interval_sec", 1)
+        self._alert = alert_manager
+        self._stop_event = stop_event
+        self._logger = logger
+
+        self._suspicious_names = {n.lower() for n in self._cfg.get("suspicious_names", [])}
+        self._log_all_root_spawns = self._cfg.get("log_all_root_spawns", True)
+        self._alert_on_suspicious_only = self._cfg.get("alert_on_suspicious_only", True)
+
+        self._known_pids: set[int] = set()
+        self._baseline_done = False
+
+    def run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self._scan()
+            except Exception as exc:
+                if self._logger:
+                    self._logger.warning(f"ProcessMonitor でエラーが発生しましたが継続します: {exc}")
+            self._stop_event.wait(self._interval)
+
+    def _scan(self) -> None:
+        current_root_pids: set[int] = set()
+
+        for proc in psutil.process_iter(["pid", "name", "uids", "cmdline", "ppid"]):
+            try:
+                info = proc.info
+                uids = info.get("uids")
+                if uids is None or uids.real != 0:
+                    continue
+                pid = info["pid"]
+                current_root_pids.add(pid)
+
+                if not self._baseline_done or pid in self._known_pids:
+                    continue
+
+                self._known_pids.add(pid)
+                self._handle_new_root_process(pid, info)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+        if not self._baseline_done:
+            self._known_pids = current_root_pids
+            self._baseline_done = True
+            return
+
+        # 消えたPIDを追跡対象から外し、メモリ使用量を抑える
+        self._known_pids &= current_root_pids
+
+    def _handle_new_root_process(self, pid: int, info: dict[str, Any]) -> None:
+        name = info.get("name") or "unknown"
+        cmdline = info.get("cmdline") or []
+        ppid = info.get("ppid")
+        cmd_str = " ".join(cmdline) if cmdline else name
+
+        is_suspicious = self._is_suspicious(name, cmdline)
+
+        if self._log_all_root_spawns:
+            self._alert.alert(
+                event_type="root_process_spawn",
+                severity="info",
+                title="root権限プロセス起動",
+                message=f"{name} (PID {pid}, PPID {ppid}) がroot権限で起動しました",
+                details={"pid": pid, "ppid": ppid, "name": name, "cmdline": cmd_str},
+            )
+
+        if is_suspicious:
+            self._alert.alert(
+                event_type="suspicious_root_process",
+                severity="critical",
+                title="🚨 不審なroot権限プロセスを検知",
+                message=f"不審なプロセス '{cmd_str}' (PID {pid}) がroot権限で起動しました",
+                details={"pid": pid, "ppid": ppid, "name": name, "cmdline": cmd_str},
+            )
+        elif not self._alert_on_suspicious_only:
+            # 詳細モード: 不審リスト以外のroot権限プロセス起動もデスクトップ通知する
+            self._alert.alert(
+                event_type="root_process_spawn_notice",
+                severity="warning",
+                title="root権限プロセス起動（詳細通知）",
+                message=f"{cmd_str} (PID {pid}) がroot権限で起動しました",
+                details={"pid": pid, "ppid": ppid, "name": name, "cmdline": cmd_str},
+            )
+
+    def _is_suspicious(self, name: str, cmdline: list[str]) -> bool:
+        if name.lower() in self._suspicious_names:
+            return True
+        if cmdline:
+            base = os.path.basename(cmdline[0]).lower()
+            if base in self._suspicious_names:
+                return True
+        return False

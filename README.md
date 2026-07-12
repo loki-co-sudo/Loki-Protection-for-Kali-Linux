@@ -1,0 +1,160 @@
+# Loki Protection for Kali Linux
+
+Kali Linux 環境における「外部からの逆ハッキング（カウンター攻撃）」および「意図しない不正プロセスの挙動」をリアルタイムに検知・防御する、自己防衛特化型のセキュリティデーモンです。
+
+セキュリティソフトがプリインストールされていない Kali Linux 環境を、ペネトレーションテスト等で安全に運用するために開発されています。
+
+> **重要**: 本ツールは、逆ハッキング対策のためにファイアウォールを自動操作します。誤設定は自分自身の管理アクセスを遮断（セルフロックアウト）するリスクがあるため、導入前に「4. 安全に使うための注意事項」を必ず読んでください。
+
+## 1. 主な機能
+
+### モジュールA: ネットワーク監視とアクティブ防御
+- 毎秒 `psutil` でリスニングポートを監視し、新規に開いたポートを検知（低重要度アラート）
+- Kali に対して外部から接続（Inbound / ESTABLISHED）してきた IP を検知し、`config.json` のホワイトリスト・信頼ネットワーク以外であれば **UFW で即座に自動遮断**
+- 起動時点で確立済みの SSH セッション元 IP は自動的に保護対象に追加し、デーモン自身の起動によって管理者がロックアウトされることを防止
+- 同一 IP への繰り返しの遮断・通知はクールダウン（既定300秒）で抑制
+
+### モジュールB: ファイル整合性・特権プロセス監視
+- `watchdog` (inotify) により `/etc/passwd`, `/etc/shadow`, `/root/.ssh/` 以下の**内容変更**（作成・変更・削除・移動）をリアルタイム検知
+  - 通常の読み取りアクセス（`ls`, `sudo`, PAM によるUID解決など）による誤検知は発生しません
+- UID 0（root）で新規に起動したプロセスを毎秒監査し、`nc` / `bash` / `python3` などの不審なプロセス名を持つプロセスが root 権限で起動した場合に Critical アラート
+
+### モジュールC: アラート・通知システム
+- `notify-send` によるデスクトップ通知（重要度に応じて urgency / アイコンを変更）
+  - root デーモンから、ログイン中のグラフィカルセッションを `loginctl` で検出し、そのユーザーの D-Bus セッションへ通知します
+- `/var/log/loki-protection.log` へ JSON Lines 形式の構造化ログを出力（書き込み権限が無い場合は自動的にフォールバックし、ログ出力の失敗でデーモンが停止することはありません）
+
+## 2. 動作環境
+
+- Kali Linux (Debian ベース)
+- Python 3.9 以上
+- root 権限での実行を前提（ネットワーク接続情報の取得・UFW操作・`/etc/shadow` の監視に必要）
+- 依存ライブラリ: `psutil`, `watchdog`（標準コマンドとして `ufw`, `notify-send`, `loginctl` を利用）
+
+## 3. インストール
+
+```bash
+sudo bash scripts/install.sh
+```
+
+このスクリプトは以下を行います。
+
+1. `psutil` / `watchdog` を含む Python パッケージのインストール（`pip install -e .`）
+2. `/etc/loki-protection/config.json` の作成（テンプレート: `config/config.example.json`）
+3. systemd サービス `loki-protection.service` の登録（`systemctl enable`）
+
+手動での操作は CLI からも可能です。
+
+```bash
+sudo loki-protection init-config                 # デフォルト設定ファイルを作成
+sudo loki-protection install-service              # systemdサービスを登録
+sudo systemctl start loki-protection               # 起動
+sudo systemctl status loki-protection               # 状態確認
+tail -f /var/log/loki-protection.log                # ログ確認
+```
+
+アンインストール:
+
+```bash
+sudo bash scripts/uninstall.sh
+```
+
+## 4. 安全に使うための注意事項（必読）
+
+- **`whitelist_ips` に、ペネトレーションテストのターゲットIPおよび自分の管理端末のIPを必ず設定してください。** 設定しない場合、正当な通信であっても未知のIPとして遮断される可能性があります。
+- 既定で `protect_active_ssh_sessions_on_start: true` になっており、デーモン起動時点で接続中のSSHセッション元IPは自動的に保護されます。ただし **デーモン起動後に新しいIPからSSH接続する場合は、事前に `whitelist_ips` へ追加するか `auto_block` を無効化してください。**
+- 誤って自分自身を遮断してしまった場合は、以下のコマンドで即座に解除できます。
+
+  ```bash
+  sudo loki-protection unblock <遮断されたIP>
+  ```
+
+- 自動遮断そのものを無効化したい場合は `config.json` の `network.auto_block` を `false` にしてください（検知・通知・ログ記録は継続されます）。
+- `--dry-run` オプションを使うと、UFWコマンドを実際には実行せずログにのみ記録する動作確認ができます。
+
+  ```bash
+  sudo loki-protection run --dry-run
+  ```
+
+## 5. 設定ファイル (`/etc/loki-protection/config.json`)
+
+```jsonc
+{
+  "scan_interval_sec": 1,
+  "log_path": "/var/log/loki-protection.log",
+  "network": {
+    "enabled": true,
+    "whitelist_ips": ["203.0.113.10"],       // 許可するターゲット/管理IP（単一IPまたはCIDR）
+    "trusted_networks": ["127.0.0.0/8", "::1/128"],
+    "monitored_ports_exclude": [22],          // 新規ポート監視から除外するポート
+    "auto_block": true,                        // UFWによる自動遮断の有効/無効
+    "protect_active_ssh_sessions_on_start": true,
+    "block_cooldown_sec": 300
+  },
+  "integrity": {
+    "enabled": true,
+    "watch_paths": ["/etc/passwd", "/etc/shadow", "/root/.ssh"]
+  },
+  "process": {
+    "enabled": true,
+    "suspicious_names": ["nc", "ncat", "bash", "python3", "..."],
+    "log_all_root_spawns": true,
+    "alert_on_suspicious_only": true
+  },
+  "notification": { "enabled": true }
+}
+```
+
+CLIからのホワイトリスト操作:
+
+```bash
+sudo loki-protection whitelist add 203.0.113.10
+sudo loki-protection whitelist remove 203.0.113.10
+sudo loki-protection whitelist list
+```
+
+## 6. CLIコマンド一覧
+
+| コマンド | 説明 |
+|---|---|
+| `loki-protection run [--dry-run]` | デーモンをフォアグラウンドで起動 |
+| `loki-protection init-config` | デフォルト設定ファイルを作成 |
+| `loki-protection status` | 稼働状況を表示 |
+| `loki-protection block <IP>` | 指定IPを即座にUFWで遮断 |
+| `loki-protection unblock <IP>` | 指定IPの遮断を解除 |
+| `loki-protection whitelist add/remove/list <IP>` | ホワイトリスト管理 |
+| `loki-protection test-notify` | デスクトップ通知の動作確認 |
+| `loki-protection install-service` / `uninstall-service` | systemdサービスの登録/解除（要root） |
+
+## 7. 非機能要件
+
+- **低負荷**: 各監視モジュールは `scan_interval_sec`（既定1秒）ごとにスリープを挟んで実行され、CPU使用率・メモリ消費を抑えています。
+- **依存関係の最小化**: 外部ライブラリは `psutil` と `watchdog` のみ。遮断・通知は標準コマンド（`ufw`, `notify-send`）に委譲しています。
+- **堅牢性**: 各監視スレッドのループは try-except で保護されており、パースエラーや権限不足などの想定外の例外が発生してもデーモン全体が停止することはありません（開発時に、非root環境で `/root/.ssh` へのアクセス権限エラーによりスレッドがクラッシュする不具合を発見し修正済みです）。
+
+## 8. プロジェクト構成
+
+```
+loki_protection/
+  cli.py               CLIエントリポイント
+  daemon.py            全モジュール統合・シグナルハンドリング
+  config.py            設定の読み込み/保存
+  logging_utils.py     JSON構造化ログ
+  alerting.py          デスクトップ通知 + ログ出力
+  firewall.py          UFW連携コントローラ
+  network_monitor.py   モジュールA: ポート監視・自動遮断
+  integrity_monitor.py モジュールB-1: ファイル整合性監視
+  process_monitor.py   モジュールB-2: root権限プロセス監査
+config/config.example.json  設定ファイルのテンプレート
+systemd/loki-protection.service
+scripts/install.sh, uninstall.sh
+tests/                 単体テスト（pytest）
+```
+
+## 9. テスト
+
+```bash
+python3 -m pip install -e .
+python3 -m pip install pytest
+python3 -m pytest tests/ -v
+```

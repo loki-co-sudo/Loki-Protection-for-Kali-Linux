@@ -1,0 +1,171 @@
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import psutil
+
+from loki_protection.network_monitor import NetworkMonitor
+
+
+def _addr(ip, port):
+    return SimpleNamespace(ip=ip, port=port)
+
+
+def _conn(status, laddr=None, raddr=None, pid=1234):
+    return SimpleNamespace(status=status, laddr=laddr, raddr=raddr, pid=pid)
+
+
+def _make_monitor(**network_overrides):
+    config = {
+        "scan_interval_sec": 1,
+        "network": {
+            "enabled": True,
+            "whitelist_ips": [],
+            "trusted_networks": ["127.0.0.0/8"],
+            "monitored_ports_exclude": [22],
+            "auto_block": True,
+            "protect_active_ssh_sessions_on_start": False,
+            "block_cooldown_sec": 300,
+            **network_overrides,
+        },
+    }
+    alert_manager = MagicMock()
+    firewall = MagicMock()
+    firewall.block_ip.return_value = True
+    stop_event = threading.Event()
+    monitor = NetworkMonitor(config, alert_manager, firewall, stop_event, logger=None)
+    return monitor, alert_manager, firewall
+
+
+class NetworkMonitorTrustTest(unittest.TestCase):
+    def test_trusted_network_default_loopback(self):
+        monitor, _, _ = _make_monitor()
+        self.assertTrue(monitor._is_trusted("127.0.0.1"))
+        self.assertFalse(monitor._is_trusted("198.51.100.1"))
+
+    def test_whitelist_ip_is_trusted(self):
+        monitor, _, _ = _make_monitor(whitelist_ips=["203.0.113.10"])
+        self.assertTrue(monitor._is_trusted("203.0.113.10"))
+
+    def test_whitelist_cidr_is_trusted(self):
+        monitor, _, _ = _make_monitor(whitelist_ips=["203.0.113.0/24"])
+        self.assertTrue(monitor._is_trusted("203.0.113.55"))
+        self.assertFalse(monitor._is_trusted("203.0.114.55"))
+
+    def test_protected_ip_is_trusted(self):
+        monitor, _, _ = _make_monitor()
+        monitor._protected_ips.add("198.51.100.9")
+        self.assertTrue(monitor._is_trusted("198.51.100.9"))
+
+
+class NetworkMonitorScanTest(unittest.TestCase):
+    def test_baseline_scan_does_not_alert(self):
+        monitor, alert_manager, firewall = _make_monitor()
+        conns = [
+            _conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 4444)),
+            _conn(psutil.CONN_ESTABLISHED, laddr=_addr("0.0.0.0", 4444), raddr=_addr("198.51.100.1", 55555)),
+        ]
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=conns):
+            monitor._scan()
+        alert_manager.alert.assert_not_called()
+        firewall.block_ip.assert_not_called()
+
+    def test_new_port_after_baseline_alerts_low_severity(self):
+        monitor, alert_manager, firewall = _make_monitor()
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline
+
+        new_conns = [_conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 4444))]
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=new_conns):
+            with patch.object(NetworkMonitor, "_safe_proc_name", return_value="python3"):
+                monitor._scan()
+
+        alert_manager.alert.assert_called_once()
+        kwargs = alert_manager.alert.call_args.kwargs
+        self.assertEqual(kwargs["event_type"], "new_listen_port")
+        self.assertEqual(kwargs["severity"], "low")
+
+    def test_excluded_port_does_not_alert(self):
+        monitor, alert_manager, firewall = _make_monitor()
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()
+
+        new_conns = [_conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 22))]
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=new_conns):
+            monitor._scan()
+
+        alert_manager.alert.assert_not_called()
+
+    def test_unknown_inbound_connection_blocked_after_baseline(self):
+        monitor, alert_manager, firewall = _make_monitor()
+        listen = _conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 4444))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen]):
+            monitor._scan()  # baseline: ポート4444はリッスン中として記録される
+
+        inbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("0.0.0.0", 4444),
+            raddr=_addr("198.51.100.1", 55555),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen, inbound]):
+            with patch.object(NetworkMonitor, "_safe_proc_name", return_value="nc"):
+                monitor._scan()
+
+        firewall.block_ip.assert_called_once_with("198.51.100.1", comment="loki-protection:auto-block")
+        alert_manager.alert.assert_called_once()
+        kwargs = alert_manager.alert.call_args.kwargs
+        self.assertEqual(kwargs["severity"], "critical")
+        self.assertTrue(kwargs["details"]["blocked"])
+
+    def test_trusted_inbound_connection_not_blocked(self):
+        monitor, alert_manager, firewall = _make_monitor(whitelist_ips=["198.51.100.1"])
+        listen = _conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 4444))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen]):
+            monitor._scan()
+
+        inbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("0.0.0.0", 4444),
+            raddr=_addr("198.51.100.1", 55555),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen, inbound]):
+            monitor._scan()
+
+        firewall.block_ip.assert_not_called()
+        alert_manager.alert.assert_not_called()
+
+    def test_cooldown_prevents_repeated_block(self):
+        monitor, alert_manager, firewall = _make_monitor()
+        listen = _conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 4444))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen]):
+            monitor._scan()
+
+        inbound1 = _conn(psutil.CONN_ESTABLISHED, laddr=_addr("0.0.0.0", 4444), raddr=_addr("198.51.100.1", 55555))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen, inbound1]):
+            monitor._scan()
+        self.assertEqual(firewall.block_ip.call_count, 1)
+
+        # 同じIPから別のポートで再接続してもクールダウン中は再遮断コマンドを呼ばない
+        inbound2 = _conn(psutil.CONN_ESTABLISHED, laddr=_addr("0.0.0.0", 4444), raddr=_addr("198.51.100.1", 55556))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen, inbound1, inbound2]):
+            monitor._scan()
+        self.assertEqual(firewall.block_ip.call_count, 1)
+
+    def test_auto_block_disabled_still_alerts_without_blocking(self):
+        monitor, alert_manager, firewall = _make_monitor(auto_block=False)
+        listen = _conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 4444))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen]):
+            monitor._scan()
+
+        inbound = _conn(psutil.CONN_ESTABLISHED, laddr=_addr("0.0.0.0", 4444), raddr=_addr("198.51.100.1", 55555))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen, inbound]):
+            monitor._scan()
+
+        firewall.block_ip.assert_not_called()
+        alert_manager.alert.assert_called_once()
+        self.assertFalse(alert_manager.alert.call_args.kwargs["details"]["blocked"])
+
+
+if __name__ == "__main__":
+    unittest.main()
