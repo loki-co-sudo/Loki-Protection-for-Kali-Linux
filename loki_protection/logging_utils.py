@@ -74,7 +74,29 @@ def setup_event_logger(log_path: str) -> logging.Logger:
     stream_handler.setFormatter(logging.Formatter("%(message)s"))
     logger.addHandler(stream_handler)
 
+    _add_syslog_handler(logger)
+
     return logger
+
+
+def _add_syslog_handler(logger: logging.Logger) -> None:
+    """syslog/journald へもログを多重化する（ベストエフォート、常時有効）。
+
+    RotatingFileHandler は書き込み失敗時にデフォルトで例外を握りつぶし stderr に
+    警告を出すのみでログ自体は失われる。/dev/log への同時出力を常時有効にしておくことで、
+    ファイルへの書き込みが何らかの理由（ディスク容量枯渇、権限変更など）で失敗・欠落
+    した場合でも journalctl 等からイベントを追跡できるようにする（T1-3: ログ欠損耐性）。
+    /dev/log が存在しない環境（コンテナ・非Linux等）では静かにスキップし、
+    デーモンの起動を妨げない。
+    """
+    try:
+        syslog_handler: logging.Handler = logging.handlers.SysLogHandler(
+            address="/dev/log", facility=logging.handlers.SysLogHandler.LOG_DAEMON
+        )
+    except OSError:
+        return
+    syslog_handler.setFormatter(logging.Formatter("loki-protection: %(message)s"))
+    logger.addHandler(syslog_handler)
 
 
 def log_event(logger: logging.Logger, event_type: str, severity: str, details: dict[str, Any]) -> None:
