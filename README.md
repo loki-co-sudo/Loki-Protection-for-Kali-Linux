@@ -320,3 +320,19 @@ python3 -m pip install -e .
 python3 -m pip install pytest
 python3 -m pytest tests/ -v
 ```
+
+### レッドチーム・シナリオのテスト（T6-1）
+
+`tests/test_redteam_scenarios.py` に、代表的な攻撃シナリオごとの検知/遮断ロジックを
+回帰確認するテストがあります（「守れているつもり」を排し、退行を検知するのが目的）。
+
+- **bind shell**: 新規listenポートの検知（低重要度）→ 未知IPからの接続を検知・自動遮断
+- **reverse shell**（T1-1の回帰）: 未知の宛先への outbound 接続を egress で検知（`auto_block`有効時は自動遮断も確認）
+- **認証情報窃取**: `/etc/shadow` 相当ファイルの変更検知（実ファイルシステム・実watchdogスレッドを使用）+ 窃取データ送信を模した outbound 接続の検知
+- **永続化**: `authorized_keys` への追記検知、かつ Loki Protection 自身がファイルを削除・隔離・書き換えしないこと（対処は Loki Hearing (ai-edr) へ委譲する設計であることの確認）
+
+**制約**: これらは検知/遮断の**ロジック**を検証するテストです。実際のDocker/VM隔離環境で
+bind/reverseシェルを起動し、実OSのUFW・conntrack・chattr操作まで通しで検証すること
+（ROADMAP T6-1が本来想定する「隔離環境での自動再現」）は、この開発環境にroot権限で
+稼働できる実機が無いため行えていません。CI等、より実機に近い環境が用意できた場合は、
+Docker/VM上での実プロセス（実際の`nc`リスナー等）を使った検証に拡張することを推奨します。
