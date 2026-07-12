@@ -20,7 +20,8 @@
       "enabled": true,
       "whitelist_ips": [],
       "auto_block": false
-    }
+    },
+    "default_deny_inbound": false
   },
   "integrity": {
     "enabled": true,

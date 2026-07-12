@@ -15,6 +15,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 - **ESTABLISHED接続の検出バックエンド（`network.backend`, 既定 `auto`）**: `conntrack` コマンドが利用可能な環境では `conntrack -E` のイベントストリームを自動的に購読し、psutilの毎秒ポーリングでは取りこぼす「接続してすぐ閉じる短命な接続」も検知できるようにする。`conntrack` が無い環境では自動的に従来の psutil ポーリングにフォールバックする（LISTENポートの検出は常にpsutilが担当）
 - 起動時点で確立済みの SSH セッション元 IP は自動的に保護対象に追加し、デーモン自身の起動によって管理者がロックアウトされることを防止
 - 同一 IP への繰り返しの遮断・通知はクールダウン（既定300秒）で抑制（inbound と egress は別クールダウンで管理）
+- **default-deny inbound（`network.default_deny_inbound`, 既定 `false`, opt-in）**: 有効化すると「検知してから遮断」ではなく「許可した送信元以外は最初から通さない」予防的なUFWベースラインを起動時に適用し、停止時に必ず原状復帰する。詳細と安全な使い方は「4. 安全に使うための注意事項」を参照
 
 ### モジュールB: ファイル整合性・特権プロセス監視
 - `watchdog` (inotify) により `/etc/passwd`, `/etc/shadow`, `/root/.ssh/` 以下の**内容変更**（作成・変更・削除・移動）をリアルタイム検知
@@ -81,6 +82,22 @@ sudo bash scripts/uninstall.sh
   sudo loki-protection run --dry-run
   ```
 
+### default-deny inbound（`network.default_deny_inbound`, 既定 `false`, opt-in）を使う場合
+
+「未知IPを検知してから遮断」ではなく「許可した送信元以外は最初から通さない」予防的な運用に切り替える機能です。**セルフロックアウトのリスクが最も高い機能なので、以下を必ず守ってください。**
+
+- **事前に `sudo ufw enable` でUFWを有効化しておいてください。** UFWが無効な環境では「適用しても実際には何も強制されない」ため、Loki Protectionは安全側に倒して適用そのものをスキップし、Critical ログを残します（保護されていると誤認する方が危険なため）。
+- 適用対象は `whitelist_ips` + `trusted_networks` + **起動時点でアクティブなSSHセッションの接続元IP** です。これらが1件も無い状態では、セルフロックアウト防止のため適用そのものを行いません。
+- 適用前に現在の UFW 設定ファイル（`/etc/ufw/user.rules` / `user6.rules` / `/etc/default/ufw` ── Debian/Kaliのufwパッケージでの標準的な配置。バックアップ方式のためファイル内容自体には依存しません）を `/etc/loki-protection/default-deny-backup/` へバックアップし、デーモン停止時（`systemctl stop` / `SIGTERM` / `SIGINT`）に**自動で原状復帰**します（復元に失敗した場合はバックアップとマーカーを保持し、次回の手動復旧に備えます）。
+- `--dry-run` で実際にはUFWを変更せず、適用予定のコマンド一覧だけをログに出力して事前確認できます。
+- **デーモンが `SIGKILL` 等で異常終了した場合、自動復元(`stop()`)が走らず default-deny が適用されたまま残ることがあります。** その場合は次のコマンドで手動復旧してください。
+
+  ```bash
+  sudo loki-protection restore-firewall
+  ```
+
+- 有効化するには `config.json` の `network.default_deny_inbound` を `true` にします。
+
 ## 5. 設定ファイル (`/etc/loki-protection/config.json`)
 
 ```jsonc
@@ -100,7 +117,8 @@ sudo bash scripts/uninstall.sh
       "enabled": true,                          // 出口(egress/outbound)監視の有効/無効
       "whitelist_ips": [],                      // 出口通信を許可する宛先（単一IPまたはCIDR）
       "auto_block": false                        // 未許可宛先への自動遮断（既定false=検知のみ）
-    }
+    },
+    "default_deny_inbound": false               // opt-in。trueでinboundのdefault-denyを適用（要UFW有効化、要whitelist）
   },
   "integrity": {
     "enabled": true,
@@ -136,6 +154,7 @@ sudo loki-protection whitelist list
 | `loki-protection whitelist add/remove/list <IP>` | ホワイトリスト管理 |
 | `loki-protection test-notify` | デスクトップ通知の動作確認 |
 | `loki-protection install-service` / `uninstall-service` | systemdサービスの登録/解除（要root） |
+| `loki-protection restore-firewall` | default-deny inbound適用中の異常終了からの手動復旧（要root） |
 
 ## 7. 非機能要件
 
@@ -155,6 +174,7 @@ loki_protection/
   firewall.py          UFW連携コントローラ
   network_monitor.py   モジュールA: ポート監視・inbound/egress検知・自動遮断
   conntrack_backend.py モジュールA: conntrackイベント購読バックエンド（任意・自動フォールバック）
+  default_deny.py       モジュールA: default-deny inbound適用（opt-in・dry-run・自動原状復帰）
   integrity_monitor.py モジュールB-1: ファイル整合性監視
   process_monitor.py   モジュールB-2: root権限プロセス監査
 config/config.example.json  設定ファイルのテンプレート

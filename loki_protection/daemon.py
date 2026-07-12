@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .alerting import AlertManager
+from .default_deny import DefaultDenyController
 from .firewall import FirewallController
 from .integrity_monitor import IntegrityMonitor
 from .logging_utils import setup_event_logger
@@ -29,6 +30,9 @@ class LokiProtectionDaemon:
             self._logger, notification_enabled=config.get("notification", {}).get("enabled", True)
         )
         self._firewall = FirewallController(logger=self._logger, dry_run=dry_run)
+        self._default_deny = DefaultDenyController(
+            self._firewall, self._config, logger=self._logger, dry_run=dry_run
+        )
 
     def start(self, foreground: bool = True) -> None:
         if os.geteuid() != 0:
@@ -38,6 +42,19 @@ class LokiProtectionDaemon:
             )
 
         self._write_pid_file()
+
+        if self._default_deny.is_enabled():
+            applied = self._default_deny.apply()
+            self._alert_manager.alert(
+                event_type="default_deny_inbound",
+                severity="low" if applied else "critical",
+                title="Default-deny inbound を適用しました" if applied else "Default-deny inbound の適用をスキップしました",
+                message=(
+                    "許可された送信元以外からの新規inbound接続を拒否するベースラインを適用しました"
+                    if applied
+                    else "セルフロックアウト防止のため適用をスキップしました（ログを確認してください）"
+                ),
+            )
 
         if self._config.get("network", {}).get("enabled", True):
             self._threads.append(
@@ -80,6 +97,7 @@ class LokiProtectionDaemon:
         self._stop_event.set()
         for t in self._threads:
             t.join(timeout=10)
+        self._default_deny.restore()
         self._alert_manager.alert(
             event_type="daemon_stop",
             severity="low",

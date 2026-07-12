@@ -44,6 +44,47 @@ class FirewallController:
         cmd = self._build_cmd(["delete", "deny", "from", validated, "to", "any"])
         return self._run(cmd)
 
+    def allow_from(self, ip_or_cidr: str, comment: str = "loki-protection") -> bool:
+        """指定IP/CIDRからの通信を許可する（default-deny適用時のホワイトリスト用）。"""
+        validated = self._validate_ip_or_network(ip_or_cidr)
+        cmd = self._build_cmd(["allow", "from", validated, "to", "any", "comment", comment])
+        return self._run(cmd)
+
+    def set_default_deny_incoming(self, deny: bool) -> bool:
+        """UFWのデフォルトinboundポリシーを変更する（deny=Trueでdefault-deny incoming）。"""
+        policy = "deny" if deny else "allow"
+        cmd = self._build_cmd(["default", policy, "incoming"])
+        return self._run(cmd)
+
+    def reload(self) -> bool:
+        """UFWにルールファイルの変更を再読込させる。"""
+        cmd = self._build_cmd(["reload"])
+        return self._run(cmd)
+
+    def is_active(self) -> bool:
+        """UFWが有効化(enable)されているかを確認する（読み取り専用、dry_runでも実行する）。
+
+        UFW未インストール・状態取得失敗の場合は安全側でFalseを返す。
+        """
+        if self._ufw_path is None:
+            return False
+        cmd = [self._ufw_path, "status"]
+        if os.geteuid() != 0:
+            cmd = ["sudo", *cmd]
+        try:
+            result = subprocess.run(cmd, check=False, timeout=10, capture_output=True, text=True)
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+        if result.returncode != 0:
+            return False
+        return result.stdout.strip().lower().startswith("status: active")
+
+    def _validate_ip_or_network(self, value: str) -> str:
+        try:
+            return str(ipaddress.ip_network(value, strict=False))
+        except ValueError as exc:
+            raise FirewallError(f"不正なIP/CIDRです: {value!r}") from exc
+
     def _validate_ip(self, ip: str) -> str:
         try:
             return str(ipaddress.ip_address(ip))

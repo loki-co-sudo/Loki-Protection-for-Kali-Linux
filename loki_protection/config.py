@@ -45,6 +45,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # pentest中の正当な外向き通信（Metasploit handler等）を誤って止めないよう既定はfalse（検知のみ）
             "auto_block": False,
         },
+        # T2-1: default-deny inbound（既定false、opt-in）。trueの場合、起動時にUFWで
+        # whitelist_ips/trusted_networks/起動時アクティブSSHセッション元以外からの
+        # 新規inbound接続を拒否するベースラインを適用し、停止時に必ず原状復帰する。
+        # UFWが有効化(enable)されていない環境や許可IPが1件も無い場合はセルフロック
+        # アウト防止のため適用しない（詳細はREADMEの「安全に使うための注意事項」）。
+        "default_deny_inbound": False,
     },
     "integrity": {
         "enabled": True,

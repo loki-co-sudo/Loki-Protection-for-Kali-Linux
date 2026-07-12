@@ -59,6 +59,78 @@ class FirewallControllerTest(unittest.TestCase):
                 ok = fw.block_ip("198.51.100.1")
                 self.assertFalse(ok)
 
+    def test_allow_from_builds_safe_argument_list(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stderr="")
+                ok = fw.allow_from("203.0.113.0/24", comment="test")
+                self.assertTrue(ok)
+                called_cmd = mock_run.call_args[0][0]
+                self.assertEqual(
+                    called_cmd,
+                    ["/usr/sbin/ufw", "allow", "from", "203.0.113.0/24", "to", "any", "comment", "test"],
+                )
+
+    def test_allow_from_rejects_invalid_cidr(self):
+        fw = FirewallController(dry_run=True)
+        with self.assertRaises(FirewallError):
+            fw.allow_from("not-a-cidr; rm -rf /")
+
+    def test_set_default_deny_incoming_builds_expected_command(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stderr="")
+                fw.set_default_deny_incoming(True)
+                self.assertEqual(mock_run.call_args[0][0], ["/usr/sbin/ufw", "default", "deny", "incoming"])
+                fw.set_default_deny_incoming(False)
+                self.assertEqual(mock_run.call_args[0][0], ["/usr/sbin/ufw", "default", "allow", "incoming"])
+
+    def test_reload_builds_expected_command(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stderr="")
+                fw.reload()
+                self.assertEqual(mock_run.call_args[0][0], ["/usr/sbin/ufw", "reload"])
+
+    def test_is_active_true_when_status_active(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stdout="Status: active\n", stderr="")
+                self.assertTrue(fw.is_active())
+
+    def test_is_active_false_when_status_inactive(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stdout="Status: inactive\n", stderr="")
+                self.assertFalse(fw.is_active())
+
+    def test_is_active_false_when_ufw_not_installed(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = None
+        with patch("loki_protection.firewall.subprocess.run") as mock_run:
+            self.assertFalse(fw.is_active())
+            mock_run.assert_not_called()
+
+    def test_is_active_runs_regardless_of_dry_run(self):
+        # is_active()は読み取り専用のクエリなので、dry_runでも実際に実行されるべき
+        fw = FirewallController(dry_run=True)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0, stdout="Status: active\n", stderr="")
+                self.assertTrue(fw.is_active())
+                mock_run.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

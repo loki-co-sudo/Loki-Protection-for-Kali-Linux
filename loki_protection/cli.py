@@ -53,6 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("install-service", help="systemdサービスとして登録する（要root）")
     sub.add_parser("uninstall-service", help="systemdサービス登録を解除する（要root）")
 
+    sub.add_parser(
+        "restore-firewall",
+        help="default_deny_inbound適用中の異常終了からの手動復旧（UFW設定をバックアップから復元）",
+    )
+
     return parser
 
 
@@ -79,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_install_service(args)
         if args.command == "uninstall-service":
             return _cmd_uninstall_service(args)
+        if args.command == "restore-firewall":
+            return _cmd_restore_firewall(args)
     except ValueError as exc:
         print(f"エラー: {exc}", file=sys.stderr)
         return 1
@@ -233,6 +240,23 @@ def _cmd_uninstall_service(args: argparse.Namespace) -> int:
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     print(f"{_SYSTEMD_UNIT_NAME} の登録を解除しました")
     return 0
+
+
+def _cmd_restore_firewall(args: argparse.Namespace) -> int:
+    from .default_deny import DefaultDenyController
+
+    if os.geteuid() != 0:
+        print("root権限で実行してください（例: sudo loki-protection restore-firewall）", file=sys.stderr)
+        return 1
+
+    config = load_config(args.config)
+    fw = FirewallController(dry_run=False)
+    controller = DefaultDenyController(fw, config)
+    if controller.restore():
+        print("default_deny_inbound のUFW設定をバックアップから復元しました。")
+        return 0
+    print("復元対象がありません（default_deny_inbound は未適用か、既に復元済みです）。")
+    return 1
 
 
 if __name__ == "__main__":
