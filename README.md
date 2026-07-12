@@ -231,6 +231,18 @@ sudo loki-protection whitelist list
 - **低負荷**: 各監視モジュールは `scan_interval_sec`（既定1秒）ごとにスリープを挟んで実行され、CPU使用率・メモリ消費を抑えています。
 - **依存関係の最小化**: 外部ライブラリは `psutil` と `watchdog` のみ。遮断・通知は標準コマンド（`ufw`, `notify-send`）に委譲しています。
 - **堅牢性**: 各監視スレッドのループは try-except で保護されており、パースエラーや権限不足などの想定外の例外が発生してもデーモン全体が停止することはありません（開発時に、非root環境で `/root/.ssh` へのアクセス権限エラーによりスレッドがクラッシュする不具合を発見し修正済みです）。
+- **死活監視・自動復帰（T5-1、tamper resistance）**: systemdサービスは `Restart=always` + `WatchdogSec=30` で構成されています。
+  - **SIGKILL・OOM-kill等で強制終了した場合**: systemdが自動的にプロセスを再起動します（`RestartSec=5`）。再起動後、デーモンは前回の停止が正常（`systemctl stop`/`SIGTERM`）でなかったことをディスク上のマーカー（`/run/loki-protection.alive`）から検知し、`event_type: "daemon_unclean_restart"` の **Critical アラート**をログ・デスクトップ通知の両方に残します。
+  - **プロセス全体がフリーズした場合**（カーネルレベルのデッドロック等でメインスレッドごと停止した場合）: `Type=notify` + `WatchdogSec=30` により、デーモンが15秒ごとに送るハートビート（`sd_notify(WATCHDOG=1)`）が30秒間途絶えるとsystemdが強制終了→自動再起動し、上記と同じCriticalアラートが記録されます。systemd管理下でない場合（`sudo loki-protection run` の直接起動等）は自動的に無効化され、通常通り動作します。
+    - **既知の制約**: このハートビートはメインスレッド（0.5秒スリープループ）から送信されるため、個々の監視スレッド（NetworkMonitor等）だけが内部でハング（例: `psutil` 呼び出しが永久にブロックする等）した場合は検知できません（メインスレッド自体は動き続けているため）。スレッド単位のハング検知（各スレッドの最終応答時刻を追跡し、いずれかが停止したらハートビートを止める等）は未実装で、将来の改善候補です。
+  - **手動検証手順**:
+    ```bash
+    sudo systemctl start loki-protection
+    sudo kill -9 $(cat /run/loki-protection.pid)
+    sleep 6   # RestartSec=5 経過を待つ
+    sudo systemctl status loki-protection      # Active: active (running) に復帰していること
+    sudo journalctl -u loki-protection -n 20   # daemon_unclean_restart のCriticalログを確認
+    ```
 
 ## 8. プロジェクト構成
 
@@ -248,6 +260,7 @@ loki_protection/
   integrity_monitor.py モジュールB-1: ファイル整合性監視
   file_protection.py    モジュールB-1: immutable/restore予防オプション（opt-in）
   process_monitor.py   モジュールB-2: root権限プロセス監査
+  sd_watchdog.py        systemd死活監視連携（sd_notify, クラッシュマーカー）
 config/config.example.json  設定ファイルのテンプレート
 systemd/loki-protection.service
 scripts/install.sh, uninstall.sh

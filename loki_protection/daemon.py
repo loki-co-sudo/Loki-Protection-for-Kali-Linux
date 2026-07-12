@@ -16,10 +16,18 @@ from .integrity_monitor import IntegrityMonitor
 from .logging_utils import setup_event_logger
 from .network_monitor import NetworkMonitor
 from .process_monitor import ProcessMonitor
+from .sd_watchdog import CrashMarker
+from .sd_watchdog import notify as sd_notify
+from .sd_watchdog import watchdog_interval_sec
 
 
 class LokiProtectionDaemon:
-    def __init__(self, config: dict[str, Any], dry_run: bool = False) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        dry_run: bool = False,
+        crash_marker_path: str | Path | None = None,
+    ) -> None:
         self._config = config
         self._dry_run = dry_run
         self._stop_event = threading.Event()
@@ -33,6 +41,9 @@ class LokiProtectionDaemon:
         self._default_deny = DefaultDenyController(
             self._firewall, self._config, logger=self._logger, dry_run=dry_run
         )
+        # T5-1: systemd Restart=always/WatchdogSec と連携し、SIGKILL・ハング後の
+        # 自動再起動をCriticalログに残す（詳細は sd_watchdog.py 参照）
+        self._crash_marker = CrashMarker(marker_path=crash_marker_path)
 
     def start(self, foreground: bool = True) -> None:
         if os.geteuid() != 0:
@@ -40,6 +51,21 @@ class LokiProtectionDaemon:
                 "root権限で実行されていません。一部の監視機能（ネットワーク接続情報の取得、"
                 "UFW操作、/etc/shadow の監視等）が正しく動作しない可能性があります。"
             )
+
+        # NOTE: start() 内で例外が起きるバグが将来混入した場合、Restart=always により
+        # 再起動ループとなり、このCriticalアラートも再起動のたびに発報され続ける
+        # （意図した挙動。systemdのStartLimitBurstで最終的にunitがfailedへ落ちるため無限ではない）。
+        if self._crash_marker.check_unclean_shutdown():
+            self._alert_manager.alert(
+                event_type="daemon_unclean_restart",
+                severity="critical",
+                title="⚠️ Loki Protection が異常終了から自動復帰しました",
+                message=(
+                    "前回の起動は正常に終了していません（SIGKILL・OOM-kill・"
+                    "systemd watchdogによる強制終了等の可能性）。Restart=always設定により自動復帰しました。"
+                ),
+            )
+        self._crash_marker.mark_running()
 
         self._write_pid_file()
 
@@ -88,12 +114,21 @@ class LokiProtectionDaemon:
             title="Loki Protection 起動",
             message="監視を開始しました",
         )
+        # systemd管理下（Type=notify）でなければ何もせず戻る
+        sd_notify("READY=1")
 
         if foreground:
             self._install_signal_handlers()
+            watchdog_interval = watchdog_interval_sec()
+            last_watchdog_ping = time.monotonic()
             try:
                 while not self._stop_event.is_set():
                     time.sleep(0.5)
+                    if watchdog_interval is not None:
+                        now = time.monotonic()
+                        if now - last_watchdog_ping >= watchdog_interval:
+                            sd_notify("WATCHDOG=1")
+                            last_watchdog_ping = now
             except KeyboardInterrupt:
                 pass
             self.stop()
@@ -102,6 +137,7 @@ class LokiProtectionDaemon:
         if self._stop_event.is_set():
             return
         self._stop_event.set()
+        sd_notify("STOPPING=1")
         for t in self._threads:
             t.join(timeout=10)
         self._default_deny.restore()
@@ -112,6 +148,7 @@ class LokiProtectionDaemon:
             message="監視を停止しました",
         )
         self._remove_pid_file()
+        self._crash_marker.mark_clean_stop()
 
     def _install_signal_handlers(self) -> None:
         def _handler(signum: int, frame: Any) -> None:
