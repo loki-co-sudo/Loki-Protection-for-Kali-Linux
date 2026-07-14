@@ -56,12 +56,18 @@ ReadWritePaths=/etc/loki-protection /etc/passwd /etc/shadow -/etc/ufw -/root/.ss
 #   （"-"はログインユーザー不在等でパスが無くても起動失敗にしないため）。
 ReadWritePaths=-/run/user
 
-# CAP_SETUID/CAP_SETGID: デスクトップ通知は `sudo -u <ログインユーザー> notify-send`
+# CAP_SETUID/CAP_SETGID: デスクトップ通知は `runuser -u <ログインユーザー> -- notify-send`
 #   でUIDを落として実行するため、rootであってもUID/GID変更のcapabilityが
 #   BoundingSetに残っていないと通知が全て静かに失敗する。
-# CAP_AUDIT_WRITE: sudoが監査レコードを書くために必要（環境によっては欠けていると
-#   sudo自体が失敗する）。
+# CAP_AUDIT_WRITE: PAMセッション（runuserが内部で開く）が監査レコードを書くために必要
+#   （環境によっては欠けていると失敗する）。
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_LINUX_IMMUTABLE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE
+# 実機検証で判明: CapabilityBoundingSetに含めるだけでは、NoNewPrivileges=true下で
+# fork/execされる子プロセス（runuser）がCAP_SETUID/CAP_SETGIDを実際に行使できず、
+# 「runuser: cannot set user id: 許可されていない操作です」で失敗しデスクトップ通知が
+# 静かに送信されなくなっていた。AmbientCapabilitiesで明示的に有効化し、fork/exec後も
+# 実効capabilityとして子プロセスに引き継がれるようにする。
+AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE
 
 ProtectKernelModules=true
 ProtectKernelTunables=true

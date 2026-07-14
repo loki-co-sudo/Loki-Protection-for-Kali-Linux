@@ -280,18 +280,25 @@
 - **受け入れ条件**: PIDが別プロセスに再利用されたケースを模擬し「停止しています」と
   報告されることをテスト。
 
-### T7-6. systemd 配下でのデスクトップ通知の実機検証（検証タスク）
+### T7-6. systemd 配下でのデスクトップ通知の実機検証（解決済み）
 
-- **現状**: コミット `6cf6e61` で `CAP_SETUID`/`CAP_SETGID`/`CAP_AUDIT_WRITE` の追加と
-  `ReadWritePaths=-/run/user` により通知経路を修復したが、**この開発環境には
-  root/systemd で稼働できる実機が無いため、実際に通知が表示されることは未検証**
-  （README §7 の実機検証手順に含めてある）。
-- **受け入れ条件**: 実機のグラフィカルセッションで `sudo systemctl restart
-  loki-protection` → Critical イベント発生時（`test-notify` は CLI 直接実行のため
-  検証にならない点に注意。実際のデーモン発報で確認する）に通知が表示されること。
-  表示されない場合は `journalctl -u loki-protection` と `sudo -u <user>` の失敗有無を
-  調査し、必要なら D-Bus 直接送信（`sudo`非依存の `dbus-send`/socket直接書き込み）への
-  置き換えを検討する。
+- **実機検証の結果**: 実際にKali実機（systemd管理下）で稼働させたところ、Criticalイベント
+  発生時にデスクトップ通知が表示されないことを確認した。`journalctl -u loki-protection` に
+  `sudo: unable to open /etc/sudoers : Operation not permitted` が継続的に記録されており、
+  原因は systemdユニットの `NoNewPrivileges=true` が `sudo`（setuidビット依存）のユーザー切替を
+  無効化していたことだった。`CAP_SETUID`/`CAP_SETGID` はBoundingSetに含まれていても、
+  `sudo` 自体がsetuidの動作を前提とした自己防衛ロジックを持つため、この組み合わせでは機能しない。
+- **修正1（sudo→runuser）**: `alerting.py` の `_desktop_notify` を `sudo -u <user> ...` から
+  `runuser -u <user> -- ...` へ置き換えた。`runuser` はsetuidビットを持たず、呼び出し元（root）が
+  既に保持する権限だけでユーザー切替を行うため、`NoNewPrivileges=true` の影響を受けない。
+- **修正2（AmbientCapabilities追加）**: 修正1適用後も実機では `runuser: cannot set user id:
+  許可されていない操作です` で失敗し続けた。`CapabilityBoundingSet` に `CAP_SETUID`/`CAP_SETGID`
+  を含めるだけでは、`NoNewPrivileges=true` 下で fork/exec される子プロセス（runuser）がその
+  capabilityを実効的に行使できないため、`systemd/loki-protection.service` に
+  `AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE` を追加することで解決した。
+- **検証状況**: 実機のKali Linux（systemd管理下、グラフィカルセッションあり）で
+  `suspicious_root_process` を実際に発火させ、デスクトップにCritical通知（recommended_action
+  の案内行を含む）が表示されることを確認済み。
 
 ---
 

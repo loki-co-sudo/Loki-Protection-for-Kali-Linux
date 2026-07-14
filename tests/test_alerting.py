@@ -1,5 +1,6 @@
 import logging
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from loki_protection.alerting import AlertManager
@@ -42,6 +43,31 @@ class AlertManagerTest(unittest.TestCase):
         with patch.object(alert, "_desktop_notify", side_effect=RuntimeError("boom")):
             # 例外が外に漏れないこと（デーモンをクラッシュさせない）
             alert.alert("test_event", "critical", "title", "message")
+
+    def test_desktop_notify_uses_runuser_not_sudo(self):
+        # systemdユニットのNoNewPrivileges=true下ではsudoがsetuid経由の権限取得に
+        # 依存しているため機能しない（実機のsystemd管理下起動で確認済み）。
+        # setuidに依存しないrunuserを使うことの回帰確認。
+        alert = AlertManager(self.logger, notification_enabled=True)
+        alert._graphical_target = (1000, "loki", ":0")
+        alert._graphical_target_resolved = True
+        with patch("loki_protection.alerting.subprocess.run") as mock_run:
+            alert._desktop_notify("title", "message", "critical")
+        called_cmd = mock_run.call_args.args[0]
+        self.assertEqual(called_cmd[0], "runuser")
+        self.assertNotIn("sudo", called_cmd)
+
+    def test_desktop_notify_failure_logs_returncode_and_stderr(self):
+        # 通知失敗はデーモンを止めないが、原因調査ができるようwarningログへ残すことの回帰確認
+        alert = AlertManager(self.logger, notification_enabled=True)
+        alert._graphical_target = (1000, "loki", ":0")
+        alert._graphical_target_resolved = True
+        fake_result = SimpleNamespace(returncode=1, stderr=b"connection refused")
+        with patch("loki_protection.alerting.subprocess.run", return_value=fake_result):
+            with patch.object(self.logger, "warning") as mock_warning:
+                alert._desktop_notify("title", "message", "critical")
+        mock_warning.assert_called_once()
+        self.assertIn("connection refused", mock_warning.call_args.args[0])
 
     def test_resolve_graphical_session_handles_missing_loginctl(self):
         alert = AlertManager(self.logger, notification_enabled=True)

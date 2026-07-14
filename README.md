@@ -315,10 +315,11 @@ sudo loki-protection whitelist list
   - `ProtectSystem=full`（`/usr`, `/boot`, `/efi`, `/etc` を読み取り専用化）+ `ProtectHome=read-only`（`/home`, `/root`, `/run/user` を読み取り専用化）
   - `ReadWritePaths=/etc/loki-protection /etc/passwd /etc/shadow -/etc/ufw -/root/.ssh`（Loki Protection自身の設定・UFWルールファイル・既定の`protection_mode: immutable`対象への書き込みに必要な範囲のみ許可。`/etc/ufw`と`/root/.ssh`は`-`プレフィックスにより、ufw未インストールやSSH鍵未作成でパスが存在しない環境でも起動失敗にならないようにしています）
   - `ReadWritePaths=-/run/user`（デスクトップ通知はログイン中ユーザーのD-Busソケット `/run/user/<uid>/bus` への接続を必要としますが、`ProtectHome=read-only` は `/run/user` も読み取り専用にし、読み取り専用マウント上のUNIXソケットへは接続自体が失敗するため、通知経路のためだけに個別に書き込み許可しています）
-  - `CapabilityBoundingSet`をUFW操作(`CAP_NET_ADMIN`/`CAP_NET_RAW`)・immutable制御(`CAP_LINUX_IMMUTABLE`)・保護ファイル読み取り(`CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH`)・プロセス監査(`CAP_SYS_PTRACE`)・`chattr`のUID非依存動作(`CAP_FOWNER`)・デスクトップ通知のUID切り替え(`CAP_SETUID`/`CAP_SETGID`/`CAP_AUDIT_WRITE` ── 通知は `sudo -u <ログインユーザー> notify-send` で実行するため、これらが無いと通知が全て静かに失敗します)に必要な最小限へ絞り込み
+  - `CapabilityBoundingSet`をUFW操作(`CAP_NET_ADMIN`/`CAP_NET_RAW`)・immutable制御(`CAP_LINUX_IMMUTABLE`)・保護ファイル読み取り(`CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH`)・プロセス監査(`CAP_SYS_PTRACE`)・`chattr`のUID非依存動作(`CAP_FOWNER`)・デスクトップ通知のUID切り替え(`CAP_SETUID`/`CAP_SETGID`/`CAP_AUDIT_WRITE` ── 通知は `runuser -u <ログインユーザー> -- notify-send` で実行するため、これらが無いと通知が全て静かに失敗します)に必要な最小限へ絞り込み
+  - `AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE`: `CapabilityBoundingSet` に含めるだけでは、`NoNewPrivileges=true` 下で fork/exec される通知用の子プロセス（`runuser`）がこれらのcapabilityを実効的に行使できず `runuser: cannot set user id: 許可されていない操作です` で失敗することが実機検証で判明したため、明示的に Ambient として付与している（詳細は [docs/ROADMAP.md](docs/ROADMAP.md) T7-6）
   - `ProtectKernelModules` / `ProtectKernelTunables` / `ProtectKernelLogs` / `ProtectControlGroups` / `RestrictSUIDSGID` / `LockPersonality` / `UMask=0077` を有効化（既知の副作用がほぼない標準的な追加ハードニング）
   - **`MemoryDenyWriteExecute` は既定でコメントアウトしています**（CPythonのネイティブ拡張と衝突する既知の報告があり、この開発環境では実機検証ができなかったため）。有効化する場合は必ず実機で動作確認してください。
-  - **検証状況**: `systemd-analyze verify` によるユニットファイルの構文検証、および `systemd-analyze security --offline=true` による静的な露出度解析はこの開発環境で実施済みです（結果: `Overall exposure level: 6.3 MEDIUM` ── UFW操作・ファイル整合性監視・immutable制御に必要な権限を意図的に残しているため、最大限厳格な設定より露出度は高めですが、これは機能要件との明示的なトレードオフです）。**ただし、実際にsystemdサービスとして起動した状態での機能動作確認（inbound自動遮断・整合性監視・chattr・デスクトップ通知等）は、この開発環境にroot権限で稼働できる実機が無いためできていません。** 導入時は必ず以下の手順で実機検証してください。
+  - **検証状況**: `systemd-analyze verify` によるユニットファイルの構文検証、および `systemd-analyze security --offline=true` による静的な露出度解析はこの開発環境で実施済みです（結果: `Overall exposure level: 6.3 MEDIUM` ── UFW操作・ファイル整合性監視・immutable制御に必要な権限を意図的に残しているため、最大限厳格な設定より露出度は高めですが、これは機能要件との明示的なトレードオフです）。実機のKali Linux（systemd管理下）での動作確認により、デスクトップ通知は上記の `AmbientCapabilities` 追加で正常に表示されることを確認済みです。**ただし、inbound自動遮断・整合性監視・chattr（immutable/restoreモード）等、その他の機能のsystemdサービスとしての動作確認はまだ行えていません。** 導入時は必ず以下の手順で実機検証してください。
     ```bash
     sudo systemctl daemon-reload
     sudo systemd-analyze security loki-protection.service   # 静的な露出度スコアを確認（インストール後の実ユニットに対して）
@@ -365,9 +366,12 @@ tests/                 単体テスト（pytest）
 
 また、コードレビューで確認したものの設計判断・優先度の理由で見送った**既知の制限**
 （restore モードのベースライン更新手段、`suspicious_names` 完全一致による亜種の見逃し、
-SSH保護のポート22固定、OS再起動を跨ぐ異常終了の検知不可、`status` のPID再利用誤判定、
-systemd配下でのデスクトップ通知の実機未検証）を、将来の改善タスクとして同ドキュメントの
-**Phase 7** に実装方針・受け入れ条件つきで記録しています。
+SSH保護のポート22固定、OS再起動を跨ぐ異常終了の検知不可、`status` のPID再利用誤判定）を、
+将来の改善タスクとして同ドキュメントの **Phase 7** に実装方針・受け入れ条件つきで記録しています。
+
+なお、**systemd配下でのデスクトップ通知**は実機検証により `NoNewPrivileges=true` と `sudo`
+（setuidビット依存）の組み合わせで通知が失敗する不具合が見つかり、`runuser`（setuid非依存）
+への置き換えで修正済みです（詳細は [docs/ROADMAP.md](docs/ROADMAP.md) T7-6 参照）。
 
 ## 10. テスト
 

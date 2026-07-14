@@ -87,9 +87,21 @@ class AlertManager:
             return
 
         uid, user, display = target
-        cmd = ["sudo", "-u", user, "env", f"DISPLAY={display}",
+        # sudo ではなく runuser を使う: sudo はsetuidビット経由での権限取得に依存しており、
+        # systemdユニットの NoNewPrivileges=true 下では setuid が無効化されるため
+        # "unable to open /etc/sudoers" 等で失敗し、通知が静かに送信されなくなる
+        # （実機のsystemd管理下での起動で確認済み）。runuserはsetuidではなく、
+        # 呼び出し元が既に持つroot権限（CAP_SETUID/CAP_SETGID）だけで動作するため影響を受けない。
+        cmd = ["runuser", "-u", user, "--", "env", f"DISPLAY={display}",
                f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", *base_cmd]
-        subprocess.run(cmd, check=False, timeout=5, capture_output=True)
+        result = subprocess.run(cmd, check=False, timeout=5, capture_output=True)
+        if result.returncode != 0 and self._logger:
+            # 通知の失敗自体はデーモンを止めないが（呼び出し元でexceptを握りつぶす設計）、
+            # 原因調査ができるようreturncode/stderrだけは警告ログに残す。
+            stderr = result.stderr.decode(errors="replace").strip() if result.stderr else ""
+            self._logger.warning(
+                f"デスクトップ通知コマンドが失敗しました (returncode={result.returncode}): {stderr}"
+            )
 
     def _resolve_graphical_session(self) -> tuple[int, str, str] | None:
         """root デーモンから、ログイン中のデスクトップユーザーのセッション情報を推定する。
