@@ -121,7 +121,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print("Loki Protection は停止しています（PIDファイルが見つかりません）")
         return 1
 
-    pid_text = pid_path.read_text(encoding="utf-8").strip()
+    try:
+        pid_text = pid_path.read_text(encoding="utf-8").strip()
+    except PermissionError:
+        print("Loki Protection は稼働中の可能性があります（権限不足のためPIDファイルを読み取れません。sudoで再実行してください）")
+        return 0
+
     try:
         pid = int(pid_text)
     except ValueError:

@@ -285,7 +285,7 @@ sudo loki-protection whitelist list
 |---|---|
 | `loki-protection run [--dry-run]` | デーモンをフォアグラウンドで起動 |
 | `loki-protection init-config` | デフォルト設定ファイルを作成 |
-| `loki-protection status` | 稼働状況を表示 |
+| `loki-protection status` | 稼働状況を表示（PIDファイルは通常root専用のため、非rootで実行すると「稼働中の可能性があります」と表示されます。確実な状態確認には `sudo` を付けるか `systemctl status loki-protection` を使用してください） |
 | `loki-protection block <IP>` | 指定IPを即座にUFWで遮断 |
 | `loki-protection unblock <IP>` | 指定IPの遮断を解除（inbound/egressどちらの自動遮断ルールも解除を試みる） |
 | `loki-protection whitelist add/remove/list <IP>` | ホワイトリスト管理 |
