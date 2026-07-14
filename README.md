@@ -183,8 +183,10 @@ T1-1のegress検知を「予防」に格上げする機能です。許可した�
 
 Loki Protection はプロセスを kill/quarantine しません（検知して ai-edr に委ねる想定）。ai-edr はネットワーク IP 遮断をしません。ただし双方が互いの正当な動作を「攻撃」と誤認する既知の摩擦点があるため、以下の除外設定を追加してください。
 
-- **ai-edr の Layer2 コントローラが root で `python3` を実行すると、Loki の `suspicious_names` の `python3` に一致して Critical 誤報が出ます。** ai-edr がシステムの `python3` インタプリタでスクリプトを起動する構成では `exe` が `/usr/bin/python3` 等になり `process.ignore_paths` は一致しないため、実質的には `process.ignore_cmdline_substrings` が有効な除外手段になります。**必ず ai-edr のエントリポイントの絶対パス（例: `/opt/ai-edr/main.py`）を指定してください。** `"main.py"` のようなベア文字列は `cmdline` への部分一致で判定されるため、攻撃者が `python3 /tmp/main.py` のような無害に見えるコマンドラインで検知を回避できてしまいます（絶対パスであれば、攻撃者が ai-edr のインストール先に書き込める時点で既に侵害されているため実害は限定的です）。ルート権限プロセス起動自体の info ログ（`log_all_root_spawns`）は無害なので、この除外後も継続して記録されます。
-- **ai-edr が `/root/.ssh` 配下等を quarantine（ファイル移動）すると、Loki の整合性監視が「移動」を Critical 検知します。** `integrity.ignore_paths` に ai-edr の隔離先ディレクトリ（例: `/var/lib/ai-edr/quarantine`）を追加してください。
+ai-edr は2つのコンポーネントに分かれており、root権限で動くのは **Layer1（`sensor_actuator`、Rustのコンパイル済みバイナリ）のみ** です。Layer2/3（`agent_controller`、Python `main.py`）はユーザー権限のsystemdユーザーサービスとして動く設計であり、rootでは動かないため、Loki Protectionの`process_monitor`（root起動プロセスのみ監査）の対象にはそもそも入りません。
+
+- **ai-edr の Layer1（`sensor_actuator`のバイナリ、例: `ai-edr-agent-svc`）はプロセス名が `suspicious_names` に一致しないため通常はCritical化しませんが、環境によってはラッパースクリプト経由の起動でcmdlineが一致するケースもあるため、念のため除外設定を入れておくと安全です。**必ず ai-edr のエントリポイント（Layer1バイナリ）の絶対パス（例: `/opt/ai-edr/sensor_actuator/target/release/ai-edr-agent-svc`）を指定してください。** ベア文字列（例: `"ai-edr-agent-svc"`）は `cmdline` への部分一致で判定されるため、攻撃者が紛らわしいコマンドラインで検知を回避する抜け道になります。絶対パスであれば、攻撃者が ai-edr のインストール先に書き込める時点で既に侵害されているため実害は限定的です。ルート権限プロセス起動自体の info ログ（`log_all_root_spawns`）は無害なので、この除外後も継続して記録されます。
+- **ai-edr が `/root/.ssh` 配下等を quarantine（ファイル移動）すると、Loki の整合性監視が「移動」を Critical 検知します。** `integrity.ignore_paths` に ai-edr の隔離先ディレクトリ（Linuxでは固定パス `/var/lib/ai-edr`、`sensor_actuator/src/platform.rs`の`state_dir()`）を追加してください。
 - ai-edr の Layer1 root サービス起動を Loki が info ログに残すのは無害です（対処不要）。
 
 `ignore_cmdline_substrings` / `ignore_paths` は単純な部分一致・前方一致で判定されるため、**エントリは可能な限り具体的に（絶対パスで）指定してください。** 曖昧なエントリは、そのままCritical検知に対する攻撃者側の抜け道になります。
@@ -193,10 +195,10 @@ Loki Protection はプロセスを kill/quarantine しません（検知して a
 {
   "process": {
     "ignore_paths": ["/opt/ai-edr"],
-    "ignore_cmdline_substrings": ["/opt/ai-edr/main.py"]
+    "ignore_cmdline_substrings": ["/opt/ai-edr/sensor_actuator/target/release/ai-edr-agent-svc"]
   },
   "integrity": {
-    "ignore_paths": ["/var/lib/ai-edr/quarantine"]
+    "ignore_paths": ["/var/lib/ai-edr"]
   }
 }
 ```
