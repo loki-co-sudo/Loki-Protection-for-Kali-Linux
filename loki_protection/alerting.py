@@ -35,10 +35,22 @@ class AlertManager:
         self._graphical_target: tuple[int, str, str] | None = None
         self._graphical_target_resolved = False
 
-    def alert(self, event_type: str, severity: str, title: str, message: str, details: dict[str, Any] | None = None) -> None:
+    def alert(
+        self,
+        event_type: str,
+        severity: str,
+        title: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+        notify: bool = True,
+    ) -> None:
         """イベントをログに記録し、必要であればデスクトップ通知を送る。
 
         severity: "info" | "low" | "warning" | "critical"
+        notify: False にすると、ログ記録・イベント連携出力は従来通り行うが
+            デスクトップ通知だけを抑制する（例: 普段使いのデスクトップで
+            egressのCritical通知が頻発しノイズになる場合の
+            `network.egress.notify` 設定から使われる）。
         """
         full_details = dict(details or {})
         full_details.setdefault("title", title)
@@ -56,7 +68,7 @@ class AlertManager:
                 # 連携出力の失敗でデーモンを落とさない（メインログへの記録は既に完了している）
                 pass
 
-        if self._notification_enabled and severity != "info":
+        if notify and self._notification_enabled and severity != "info":
             try:
                 self._desktop_notify(title, message, severity)
             except Exception:

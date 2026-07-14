@@ -12,6 +12,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 - 毎秒 `psutil` でリスニングポートを監視し、新規に開いたポートを検知（低重要度アラート）
 - Kali に対して外部から接続（Inbound / ESTABLISHED）してきた IP を検知し、`config.json` のホワイトリスト・信頼ネットワーク以外であれば **UFW で即座に自動遮断**（UFWの仕様で既存ルールが0件だと `insert 1` による最優先ルール挿入が失敗するため、その場合は自動的に末尾追加の deny ルールへフォールバックする）
 - **出口（egress / outbound）監視**: 自ホストがリッスンしていないローカルポートから確立された ESTABLISHED 接続（＝自ホストから外部への発信）を検知し、宛先IPが `network.egress.whitelist_ips` / `trusted_networks` に含まれなければ **Critical アラート**を発報（リバースシェル・C2ビーコンの検知）。誤検知で自分の pentest 通信を止めないよう、既定では検知のみで自動遮断はしない（`network.egress.auto_block` で有効化可能）
+  - **`network.egress.notify`（既定 `true`）**: 普段使いのデスクトップ運用では、ブラウザ等が新しい宛先IPへ接続するたびにCritical通知が頻発しアラート疲れの原因になる。`false` にすると検知・ログ記録・イベント連携出力（`event_export`）・`auto_block` は一切変えずに**デスクトップ通知だけ**を止められる（検知能力そのものは落とさない。ログは常時記録され続けるため事後確認は可能）
 - **ESTABLISHED接続の検出バックエンド（`network.backend`, 既定 `auto`）**: `conntrack` コマンドが利用可能な環境では `conntrack -E` のイベントストリームを自動的に購読し、psutilの毎秒ポーリングでは取りこぼす「接続してすぐ閉じる短命な接続」も検知できるようにする。`conntrack` が無い環境では自動的に従来の psutil ポーリングにフォールバックする（LISTENポートの検出は常にpsutilが担当）
   - conntrack由来の接続は、イベントに含まれる**確定した通信方向（inbound/outbound）**で分類する。「LISTEN中のポートかどうか」による推定だと、リッスンしていないポートへの inbound SYN（ポートスキャン等も conntrack の `[NEW]` イベントとして現れる）を outbound と誤分類し、「egress（リバースシェル）検知」の誤報や攻撃元IPへの誤った方向の遮断につながるため
   - 自ホストのIP一覧は起動時だけでなく**約60秒ごとに再取得**する（VPN接続 (tun0) や DHCP 更新でIPが変わっても検知が素通りにならないようにするため）
@@ -30,6 +31,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 - root権限で新規に起動したプロセスを毎秒監査し、`nc` / `bash` / `python3` などの不審なプロセス名を持つプロセスが root 権限で起動した場合に Critical アラート
   - 判定は real UID と effective UID の**どちらか**が 0 なら対象（real だけを見ると、suid バイナリ経由の昇格 ── real は一般ユーザーのまま effective だけ root ── を見逃すため）
 - **相互ホワイトリスト（`process.ignore_paths` / `ignore_cmdline_substrings`, `integrity.ignore_paths`）**: Loki Hearing (ai-edr) 等、同一ホストで併用する正当なroot権限ツールとの誤検知を抑制。詳細は「4. 安全に使うための注意事項」の「Loki Hearing (ai-edr) と併用する場合の推奨設定」を参照
+- **自己検知の抑制（既定）**: Loki Protection 自身も `python3` 経由で起動するため、`suspicious_names` の `python3` に自己一致し、起動のたびに自分自身へCriticalアラートが出てしまう。`exe` は常に `/usr/bin/python3` になり `ignore_paths`（前方一致）は効かないため、`process.ignore_cmdline_substrings` に自身の絶対パス `/usr/local/bin/loki-protection` を既定で登録し抑制している（`config/config.example.json` / CLIの `init-config` 双方の既定値）。インストール先を変更した場合はこの値も合わせて変更すること。
 - **イベント連携アダプタ（`event_export`, 既定 `false`, opt-in）**: 検知イベントをai-edr等の外部ツールが取り込みやすいJSON Lines形式で別ファイルへ出力（Loki側の出力のみ完結。取り込み側の対応は連携先ツール次第）。詳細は「4. 安全に使うための注意事項」の「イベント連携アダプタ」を参照
 - **設定ファイル自体の改ざん検知（`integrity.watch_config_file`, 既定 `true`, opt-out）**: 実際に読み込まれた `config.json` 自体も自動的に整合性監視対象へ加え、想定外の変更を Critical 検知する（`watch_paths` への手動追加は不要）。`protection_mode` を `"restore"`/`"immutable"` にしていれば config.json 自体も予防対象になる（副作用の注意は「4. 安全に使うための注意事項」参照）
 
@@ -237,6 +239,7 @@ Loki が検知したイベントを、ai-edr 等の外部ツールが取り込�
       "enabled": true,                          // 出口(egress/outbound)監視の有効/無効
       "whitelist_ips": [],                      // 出口通信を許可する宛先（単一IPまたはCIDR）
       "auto_block": false,                       // 未許可宛先への自動遮断（既定false=検知のみ）
+      "notify": true,                             // falseで検知・ログは維持したままデスクトップ通知だけ抑制（普段使いデスクトップ向け）
       "default_deny_egress": false                // opt-in。trueでegressのdefault-denyを適用（要UFW有効化、要whitelist）
     },
     "default_deny_inbound": false               // opt-in。trueでinboundのdefault-denyを適用（要UFW有効化、要whitelist）
@@ -254,7 +257,7 @@ Loki が検知したイベントを、ai-edr 等の外部ツールが取り込�
     "log_all_root_spawns": true,
     "alert_on_suspicious_only": true,
     "ignore_paths": [],                         // ai-edr等の実行ファイルパス（前方一致）を除外
-    "ignore_cmdline_substrings": []              // cmdlineへの部分一致で除外（例: "ai-edr"）
+    "ignore_cmdline_substrings": ["/usr/local/bin/loki-protection"]  // 既定でLoki自身を自己検知から除外（cmdlineへの部分一致）
   },
   "notification": { "enabled": true },
   "event_export": {

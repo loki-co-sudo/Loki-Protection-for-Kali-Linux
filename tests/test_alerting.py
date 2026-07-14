@@ -28,6 +28,15 @@ class AlertManagerTest(unittest.TestCase):
             alert.alert("test_event", "critical", "title", "message")
             mock_notify.assert_not_called()
 
+    def test_notify_false_skips_desktop_notify_even_when_critical(self):
+        # network.egress.notify=false 等、通知だけを個別に抑制するケースの回帰確認。
+        # notification_enabled は true のままでも、呼び出し側が notify=False を渡せば
+        # デスクトップ通知だけが止まり、ログ記録自体には影響しないこと。
+        alert = AlertManager(self.logger, notification_enabled=True)
+        with patch.object(alert, "_desktop_notify") as mock_notify:
+            alert.alert("test_event", "critical", "title", "message", notify=False)
+            mock_notify.assert_not_called()
+
     def test_desktop_notify_failure_does_not_raise(self):
         alert = AlertManager(self.logger, notification_enabled=True)
         with patch.object(alert, "_desktop_notify", side_effect=RuntimeError("boom")):

@@ -21,7 +21,8 @@
       "enabled": true,
       "whitelist_ips": [],
       "auto_block": false,
-      "default_deny_egress": false
+      "default_deny_egress": false,
+      "notify": true
     },
     "default_deny_inbound": false
   },
@@ -45,7 +46,7 @@
     "log_all_root_spawns": true,
     "alert_on_suspicious_only": true,
     "ignore_paths": [],
-    "ignore_cmdline_substrings": []
+    "ignore_cmdline_substrings": ["/usr/local/bin/loki-protection"]
   },
   "notification": {
     "enabled": true

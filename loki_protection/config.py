@@ -53,6 +53,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # 拒否するベースラインを適用し、停止時に必ず原状復帰する。DNS等の正常なインター
             # ネット利用も含めて全て許可制になるため、有効化前に必ずREADMEを確認すること。
             "default_deny_egress": False,
+            # 普段使いのデスクトップ運用等でegressのCritical通知が頻発しノイズになる場合に
+            # false へ変更する。検知・ログ記録・event_export・auto_blockは一切変わらず、
+            # デスクトップ通知だけが止まる（アラート疲れ対策。検知能力は落とさない）。
+            "notify": True,
         },
         # T2-1: default-deny inbound（既定false、opt-in）。trueの場合、起動時にUFWで
         # whitelist_ips/trusted_networks/起動時アクティブSSHセッション元以外からの
@@ -97,7 +101,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # （例: ai-edrのLayer2コントローラがrootでpython3を実行するとsuspicious_namesの
         # python3に一致しCritical誤報になるケース）
         "ignore_paths": [],
-        "ignore_cmdline_substrings": [],
+        # Loki Protection自身もpython3経由で起動するため、上記のsuspicious_namesの
+        # "python3" に自己一致してCritical誤報が出る（起動のたびに毎回発報される）。
+        # exeパスは常に /usr/bin/python3 になり ignore_paths は一致しないため、
+        # ai-edrと同様の理由で ignore_cmdline_substrings に自身の絶対パスを既定登録する。
+        "ignore_cmdline_substrings": ["/usr/local/bin/loki-protection"],
     },
     "notification": {
         "enabled": True,

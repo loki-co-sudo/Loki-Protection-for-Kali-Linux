@@ -56,6 +56,10 @@ class NetworkMonitor(threading.Thread):
             list(egress_cfg.get("whitelist_ips", []))
         )
         self._egress_auto_block = egress_cfg.get("auto_block", False)
+        # 普段使いのデスクトップ等、ブラウザ等が頻繁に新規宛先へ接続する環境では
+        # egressのCritical通知が鳴り続けアラート疲れを招くため、ログ・イベント連携出力は
+        # 維持したままデスクトップ通知だけを止められるようにする（検知能力は変えない）。
+        self._egress_notify = egress_cfg.get("notify", True)
         self._egress_last_action_time: dict[str, float] = {}
 
         self._backend_mode = self._cfg.get("backend", "auto")  # "auto" | "psutil" | "conntrack"
@@ -331,6 +335,7 @@ class NetworkMonitor(threading.Thread):
                 "blocked": blocked,
                 "auto_block_enabled": self._egress_auto_block,
             },
+            notify=self._egress_notify,
         )
 
     @staticmethod

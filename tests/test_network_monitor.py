@@ -243,6 +243,40 @@ class NetworkMonitorEgressTest(unittest.TestCase):
         firewall.block_out_to.assert_called_once_with("198.51.100.50", comment="loki-protection:egress-auto-block")
         self.assertTrue(alert_manager.alert.call_args.kwargs["details"]["blocked"])
 
+    def test_egress_notify_false_still_alerts_but_suppresses_notification(self):
+        # 普段使いのデスクトップでegress検知のCritical通知が頻発するのを避けるための
+        # network.egress.notify=false: 検知(alert呼び出し自体)は維持しつつ、
+        # AlertManager側へ notify=False を渡してデスクトップ通知だけを止める。
+        monitor, alert_manager, firewall = _make_monitor(egress={"notify": False})
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline
+
+        outbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("10.0.0.5", 54321),
+            raddr=_addr("198.51.100.50", 4444),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[outbound]):
+            monitor._scan()
+
+        alert_manager.alert.assert_called_once()
+        self.assertFalse(alert_manager.alert.call_args.kwargs["notify"])
+
+    def test_egress_notify_defaults_true(self):
+        monitor, alert_manager, firewall = _make_monitor()
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline
+
+        outbound = _conn(
+            psutil.CONN_ESTABLISHED,
+            laddr=_addr("10.0.0.5", 54321),
+            raddr=_addr("198.51.100.50", 4444),
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[outbound]):
+            monitor._scan()
+
+        self.assertTrue(alert_manager.alert.call_args.kwargs["notify"])
+
     def test_egress_disabled_suppresses_outbound_alert(self):
         monitor, alert_manager, firewall = _make_monitor(egress={"enabled": False})
         with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
