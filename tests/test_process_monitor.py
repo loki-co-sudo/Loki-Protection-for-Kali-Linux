@@ -78,6 +78,9 @@ class ProcessMonitorTest(unittest.TestCase):
         severities = [c.kwargs["severity"] for c in alert_manager.alert.call_args_list]
         self.assertIn("critical", severities)
 
+        critical_call = next(c for c in alert_manager.alert.call_args_list if c.kwargs["severity"] == "critical")
+        self.assertIn("kill -9 400", critical_call.kwargs["details"]["recommended_action"])
+
     def test_known_pid_not_realerted(self):
         monitor, alert_manager = _make_monitor()
         with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[]):

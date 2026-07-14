@@ -91,15 +91,27 @@ class _TargetPathHandler(FileSystemEventHandler):
         message = f"{path} に対する変更 ({label}) を検知しました"
         if auto_restored is True:
             message += "。起動時スナップショットから自動復元しました"
+            recommended_action = "自動復元済みです。想定した変更（useradd/passwd等）であれば対応不要です"
         elif auto_restored is False:
             message += "。自動復元を試みましたが失敗しました"
+            recommended_action = f"至急内容を確認してください: sudo cat {path}"
+        else:
+            recommended_action = (
+                f"想定した変更（useradd/passwd/ssh-copy-id等）でなければ至急内容を確認: sudo cat {path} "
+                f"／ 予防を強化するなら config.json の integrity.protection_mode を \"restore\" か \"immutable\" に"
+            )
 
         self._alert.alert(
             event_type="file_integrity_change",
             severity="critical",
             title="🔒 重要ファイルの変更を検知",
-            message=message,
-            details={"path": path, "change_type": event_type, "auto_restored": auto_restored},
+            message=f"{message}\n→ {recommended_action}",
+            details={
+                "path": path,
+                "change_type": event_type,
+                "auto_restored": auto_restored,
+                "recommended_action": recommended_action,
+            },
         )
 
 

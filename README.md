@@ -38,6 +38,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 ### モジュールC: アラート・通知システム
 - `notify-send` によるデスクトップ通知（重要度に応じて urgency / アイコンを変更）
   - root デーモンから、ログイン中のグラフィカルセッションを `loginctl` で検出し、そのユーザーの D-Bus セッションへ通知します
+- **対応への導線（recommended_action）**: 検知して終わりにせず、「不審なら何をすればいいか／正当なら何をすればいいか」を具体的なコマンドや設定変更として、デスクトップ通知本文（末尾の `→` 行）とログの `details.recommended_action` 双方に含めます（`jq` 等で機械的に取り出すことも可能）。対象は `unknown_inbound_connection`（未知IPからの侵入） / `unknown_outbound_connection`（egress/リバースシェルの疑い） / `suspicious_root_process`（不審なroot権限プロセス） / `file_integrity_change`（重要ファイルの改ざん）の4種類。あくまで**提案**であり、遮断・kill・ホワイトリスト登録等の実行判断は常に利用者が行います（Loki Protection自身がプロセスkillや自動修復以上の対応を行うことはありません）
 - `/var/log/loki-protection.log` へ JSON Lines 形式の構造化ログを出力（書き込み権限が無い場合は自動的にフォールバックし、ログ出力の失敗でデーモンが停止することはありません）
   - 検知イベントだけでなく起動メッセージや権限警告などの運用ログも JSON オブジェクトに包んで記録するため、**ファイルの全行が JSON として parse 可能**です（`event_type: "operational"` として区別）。`jq` 等でそのまま処理できます
   - **ログの多重化**: 全ログを `/dev/log` 経由で syslog/journald へも常時多重出力します（ベストエフォート）。ディスク容量枯渇やファイル権限変更などでログファイルへの書き込みが欠落しても、`journalctl` から loki-protection のエントリを確認できます（フィルタの具体的なタグは環境のjournald設定に依存するため、`journalctl | grep loki-protection` 等で確認してください）。`/dev/log` が存在しない環境（コンテナ等）では自動的にスキップされ、デーモンの起動は妨げられません

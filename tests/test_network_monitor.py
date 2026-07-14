@@ -122,6 +122,8 @@ class NetworkMonitorScanTest(unittest.TestCase):
         kwargs = alert_manager.alert.call_args.kwargs
         self.assertEqual(kwargs["severity"], "critical")
         self.assertTrue(kwargs["details"]["blocked"])
+        # 遮断済みの場合は誤検知時の解除コマンドを案内する
+        self.assertIn("unblock 198.51.100.1", kwargs["details"]["recommended_action"])
 
     def test_trusted_inbound_connection_not_blocked(self):
         monitor, alert_manager, firewall = _make_monitor(whitelist_ips=["198.51.100.1"])
@@ -169,7 +171,11 @@ class NetworkMonitorScanTest(unittest.TestCase):
 
         firewall.block_ip.assert_not_called()
         alert_manager.alert.assert_called_once()
-        self.assertFalse(alert_manager.alert.call_args.kwargs["details"]["blocked"])
+        kwargs = alert_manager.alert.call_args.kwargs
+        self.assertFalse(kwargs["details"]["blocked"])
+        # 未遮断の場合は「遮断 or ホワイトリスト追加」の両方の導線を案内する
+        self.assertIn("loki-protection block 198.51.100.1", kwargs["details"]["recommended_action"])
+        self.assertIn("whitelist add 198.51.100.1", kwargs["details"]["recommended_action"])
 
 
 class NetworkMonitorEgressTest(unittest.TestCase):
@@ -195,6 +201,9 @@ class NetworkMonitorEgressTest(unittest.TestCase):
         # egress の auto_block は既定 false なので検知のみで遮断は呼ばれない
         firewall.block_ip.assert_not_called()
         self.assertFalse(kwargs["details"]["blocked"])
+        # プロセスを特定できた場合はkillコマンドと、whitelist追加(手動編集)の両方を案内する
+        self.assertIn("kill -9", kwargs["details"]["recommended_action"])
+        self.assertIn("network.egress.whitelist_ips", kwargs["details"]["recommended_action"])
 
     def test_outbound_connection_to_whitelisted_ip_does_not_alert(self):
         monitor, alert_manager, firewall = _make_monitor(egress={"whitelist_ips": ["198.51.100.50"]})

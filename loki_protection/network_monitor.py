@@ -256,20 +256,26 @@ class NetworkMonitor(threading.Thread):
         if blocked:
             title = "⚠️ 未知の接続を遮断"
             message = f"IP: {ip} からの接続 (ポート {local_port}) を拒否しました"
+            recommended_action = f"正当な接続だった場合は解除: sudo loki-protection unblock {ip}"
         elif self._auto_block:
             title = "⚠️ 未知の接続を検知（遮断失敗）"
             message = f"IP: {ip} からの接続 (ポート {local_port}) を検知しましたが遮断に失敗しました" + (
                 f" ({block_error})" if block_error else ""
             )
+            recommended_action = f"手動で遮断: sudo loki-protection block {ip}"
         else:
             title = "⚠️ 未知の接続を検知"
             message = f"IP: {ip} からの接続 (ポート {local_port}) を検知しました（自動遮断は無効です）"
+            recommended_action = (
+                f"怪しい場合は遮断: sudo loki-protection block {ip} "
+                f"／ 正当な接続なら今後の誤検知を防ぐため: sudo loki-protection whitelist add {ip}"
+            )
 
         self._alert.alert(
             event_type="unknown_inbound_connection",
             severity="critical",
             title=title,
-            message=message,
+            message=f"{message}\n→ {recommended_action}",
             details={
                 "remote_ip": ip,
                 "remote_port": remote_port,
@@ -278,6 +284,7 @@ class NetworkMonitor(threading.Thread):
                 "process": proc_name,
                 "blocked": blocked,
                 "auto_block_enabled": self._auto_block,
+                "recommended_action": recommended_action,
             },
         )
 
@@ -312,20 +319,34 @@ class NetworkMonitor(threading.Thread):
         if blocked:
             title = "🚨 出口(egress)通信を遮断"
             message = f"未許可の宛先 {ip}:{remote_port} への外向き接続を遮断しました（リバースシェル/C2の可能性）"
+            recommended_action = (
+                f"正当な通信だった場合は解除: sudo loki-protection unblock {ip} "
+                f"（再発防止に config.json の network.egress.whitelist_ips へ {ip} を追加）"
+            )
         elif self._egress_auto_block:
             title = "🚨 出口(egress)通信を検知（遮断失敗）"
             message = f"未許可の宛先 {ip}:{remote_port} への外向き接続を検知しましたが遮断に失敗しました" + (
                 f" ({block_error})" if block_error else ""
             )
+            recommended_action = f"手動で遮断: sudo loki-protection block {ip}"
         else:
             title = "🚨 出口(egress)通信を検知"
             message = f"未許可の宛先 {ip}:{remote_port} への外向き接続を検知しました（リバースシェル/C2の可能性、自動遮断は無効です）"
+            recommended_action = (
+                f"不審なら接続元プロセスを終了: sudo kill -9 {pid} 、または遮断: sudo loki-protection block {ip} "
+                f"／ 正当な通信（pentestツール等）なら config.json の network.egress.whitelist_ips へ {ip} を追加"
+                if pid is not None
+                else (
+                    f"不審なら遮断: sudo loki-protection block {ip} "
+                    f"／ 正当な通信（pentestツール等）なら config.json の network.egress.whitelist_ips へ {ip} を追加"
+                )
+            )
 
         self._alert.alert(
             event_type="unknown_outbound_connection",
             severity="critical",
             title=title,
-            message=message,
+            message=f"{message}\n→ {recommended_action}",
             details={
                 "remote_ip": ip,
                 "remote_port": remote_port,
@@ -334,6 +355,7 @@ class NetworkMonitor(threading.Thread):
                 "process": proc_name,
                 "blocked": blocked,
                 "auto_block_enabled": self._egress_auto_block,
+                "recommended_action": recommended_action,
             },
             notify=self._egress_notify,
         )

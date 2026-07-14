@@ -97,12 +97,23 @@ class ProcessMonitor(threading.Thread):
             )
 
         if is_suspicious:
+            recommended_action = (
+                f"不審なら終了: sudo kill -9 {pid} "
+                f"／ 正当なツール（ai-edr等）なら誤検知防止に config.json の "
+                f"process.ignore_cmdline_substrings へ実行ファイルの絶対パスを追加"
+            )
             self._alert.alert(
                 event_type="suspicious_root_process",
                 severity="critical",
                 title="🚨 不審なroot権限プロセスを検知",
-                message=f"不審なプロセス '{cmd_str}' (PID {pid}) がroot権限で起動しました",
-                details={"pid": pid, "ppid": ppid, "name": name, "cmdline": cmd_str},
+                message=f"不審なプロセス '{cmd_str}' (PID {pid}) がroot権限で起動しました\n→ {recommended_action}",
+                details={
+                    "pid": pid,
+                    "ppid": ppid,
+                    "name": name,
+                    "cmdline": cmd_str,
+                    "recommended_action": recommended_action,
+                },
             )
         elif not self._alert_on_suspicious_only:
             # 詳細モード: 不審リスト以外のroot権限プロセス起動もデスクトップ通知する

@@ -63,6 +63,15 @@ class TargetPathHandlerIgnorePathsTest(unittest.TestCase):
         handler._handle(_event("modified", "/etc/passwd"))
         alert_manager.alert.assert_called_once()
 
+    def test_alert_includes_recommended_action_hint(self):
+        # 検知しただけで終わらず、次に何をすればいいかの導線をdetailsとmessage双方に含めること
+        alert_manager = MagicMock()
+        handler = _TargetPathHandler({"/etc/passwd"}, alert_manager, ignore_paths=[])
+        handler._handle(_event("modified", "/etc/passwd"))
+        kwargs = alert_manager.alert.call_args.kwargs
+        self.assertIn("protection_mode", kwargs["details"]["recommended_action"])
+        self.assertIn(kwargs["details"]["recommended_action"], kwargs["message"])
+
 
 class ConfigFileWatchTest(unittest.TestCase):
     """T5-3: 実際に読み込まれたconfig.json自体も改ざん検知対象に自動的に含める。"""
