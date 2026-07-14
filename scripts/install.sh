@@ -19,7 +19,9 @@ if ! command -v notify-send >/dev/null 2>&1; then
 fi
 
 echo "== Python パッケージのインストール =="
-python3 -m pip install --break-system-packages "$PROJECT_ROOT"
+# systemd/loki-protection.service 等、パッケージ外のリソースをプロジェクトルートから
+# 参照する設計（cli.py の _PACKAGE_ROOT）のため editable インストールが必須。
+python3 -m pip install --break-system-packages -e "$PROJECT_ROOT"
 
 echo "== 設定ファイルの作成 =="
 mkdir -p /etc/loki-protection
@@ -32,7 +34,15 @@ else
 fi
 
 echo "== systemd サービスの登録 =="
-loki-protection install-service --config /etc/loki-protection/config.json
+# 環境によっては sudo の secure_path に /usr/local/bin が含まれず、
+# PATH 経由の `loki-protection` 呼び出しが command not found になるため、
+# pip のインストール先を sysconfig から直接解決して絶対パスで呼び出す。
+LOKI_PROTECTION_BIN="$(python3 -c 'import sysconfig; print(sysconfig.get_path("scripts"))')/loki-protection"
+if [[ ! -x "$LOKI_PROTECTION_BIN" ]]; then
+  echo "エラー: $LOKI_PROTECTION_BIN が見つかりません（pip install に失敗している可能性があります）" >&2
+  exit 1
+fi
+"$LOKI_PROTECTION_BIN" install-service
 
 echo ""
 echo "インストールが完了しました。"

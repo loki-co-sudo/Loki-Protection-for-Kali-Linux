@@ -76,6 +76,21 @@ tail -f /var/log/loki-protection.log                # ログ確認
 sudo bash scripts/uninstall.sh
 ```
 
+**環境によっては `sudo` の `secure_path` に `/usr/local/bin`（pipのインストール先）が含まれておらず、
+`sudo loki-protection ...` が `command not found` になることがあります。** `install.sh` 自体は
+インストール先を `sysconfig` から絶対パスで解決するためこの問題の影響を受けませんが、インストール後に
+手動で `sudo loki-protection <サブコマンド>` を実行する際に同じ症状が出た場合は、次のいずれかで対処してください。
+
+```bash
+# 症状の確認
+sudo bash -c 'echo $PATH'   # /usr/local/bin が含まれていなければ該当
+
+# 対処1: 絶対パスで呼び出す
+sudo /usr/local/bin/loki-protection status
+
+# 対処2: sudoers の secure_path に /usr/local/bin を追加する（要 visudo）
+```
+
 ## 4. 安全に使うための注意事項（必読）
 
 - **`whitelist_ips` に、ペネトレーションテストのターゲットIPおよび自分の管理端末のIPを必ず設定してください。** 設定しない場合、正当な通信であっても未知のIPとして遮断される可能性があります。

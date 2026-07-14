@@ -8,7 +8,7 @@ Wants=network.target
 # WatchdogSecと組み合わせることで、ハング検知（一定時間WATCHDOG=1が届かない場合）も
 # systemd側で行えるようになる（T5-1、詳細はREADME参照）。
 Type=notify
-ExecStart=/usr/local/bin/loki-protection run --config /etc/loki-protection/config.json
+ExecStart=/usr/local/bin/loki-protection --config /etc/loki-protection/config.json run
 # Restart=always: SIGKILL・OOM-kill・ハング（watchdogタイムアウト）等、理由を問わず
 # プロセスが終了したら自動再起動する（`systemctl stop`による意図的な停止は除く）。
 Restart=always
