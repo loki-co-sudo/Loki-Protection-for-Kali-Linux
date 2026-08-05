@@ -223,7 +223,10 @@ def _cmd_test_notify(args: argparse.Namespace) -> int:
     from .logging_utils import setup_event_logger
 
     config = load_config(args.config)
-    logger = setup_event_logger(config.get("log_path", "/var/log/loki-protection.log"))
+    logger = setup_event_logger(
+        config.get("log_path", "/var/log/loki-protection.log"),
+        group_readable_group=config.get("log_group_readable_group"),
+    )
     alert = AlertManager(logger, notification_enabled=True)
     alert.alert(
         event_type="test_notify",

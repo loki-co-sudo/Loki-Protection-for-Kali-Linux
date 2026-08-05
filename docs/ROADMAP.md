@@ -187,6 +187,23 @@
   ログは append-only（`chattr +a`）オプション。
 - **受け入れ条件**: 設定改ざんが検知されるテスト。
 
+### T5-4. ログの外部ツール向けグループ共有読み取り（Loki Watchtowerからの要望で追加）
+
+- **目的**: Loki Watchtower（複数の監視ツールのログを横断表示する読み取り専用ビューア）等、
+  root権限を持たない外部ツールにログを渡せるようにする。`log_path`（`/var/log/loki-protection.log`）
+  は既定でroot専有（`rw-------`）のため、そのままでは一般ユーザーで動くWatchtowerから読めない。
+- **実装方針**: `config.json` に `log_group_readable_group`（既定 `null`, opt-in）を追加。
+  指定したグループへログファイルの所有グループを変更し `0640` にする
+  (`logging_utils._GroupReadableRotatingFileHandler`)。ローテーション時も再適用する。
+  グループが存在しない場合は権限変更をスキップし警告のみ出す(デーモンを止めない)。
+  `log_append_only` と併用可能(`chattr +a`はrename/unlinkのみ拒否し、chown/chmodは妨げない)。
+- **受け入れ条件**: `tests/test_logging_utils.py::GroupReadableLogHandlerTest`
+  (グループ存在時のchown/chmod、グループ不在時のスキップ、ローテーション後の再適用、
+  append-onlyとの併用)。**実装・テスト済み。** 非root環境で実際にファイル作成→
+  指定グループへの所有変更→`0640`が反映されることを確認済み(README「4. 安全に使うための
+  注意事項」参照)。グループ作成・ユーザーのグループ追加(`sudo groupadd`/`usermod -aG`)は
+  利用者自身が行う必要がある。
+
 ---
 
 ## Phase 6 ―継続的検証（「防弾」を名乗るための証拠）

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import grp
 import json
 import logging
 import logging.handlers
@@ -14,6 +15,35 @@ from typing import Any
 
 LOGGER_NAME = "loki_protection"
 _AUTODETECT = object()
+_GROUP_READABLE_MODE = 0o640
+
+
+def _apply_group_readable_permissions(path: str, group_name: str) -> None:
+    """ログファイルを`group_name`から読み取り可能にする(所有グループ変更 + 0640)。
+
+    Watchtowerのような読み取り専用の外部ツールに、root権限を持たせずログを渡すための
+    opt-in対応(config.jsonの`log_group_readable_group`で有効化。既定None=無効)。
+    グループが存在しない環境では権限変更をスキップし警告のみ出す(デーモンの起動や
+    ログ出力自体は妨げない。他の権限系機能と同じ「ベストエフォート」の方針)。
+    """
+    try:
+        gid = grp.getgrnam(group_name).gr_gid
+    except KeyError:
+        print(
+            f"[loki-protection] 警告: グループ '{group_name}' が見つからないため、"
+            f" {path} のグループ読み取り権限を設定できません。"
+            f" 先に `sudo groupadd {group_name}` 等でグループを作成してください。",
+            file=sys.stderr,
+        )
+        return
+    try:
+        os.chown(path, -1, gid)
+        os.chmod(path, _GROUP_READABLE_MODE)
+    except OSError as exc:
+        print(
+            f"[loki-protection] 警告: {path} のグループ権限設定に失敗しました ({exc})。",
+            file=sys.stderr,
+        )
 
 
 class _JsonLinesFormatter(logging.Formatter):
@@ -49,7 +79,30 @@ def _run_chattr(flag: str, path: str, chattr_path: str) -> bool:
     return result.returncode == 0
 
 
-class _AppendOnlyRotatingFileHandler(logging.handlers.RotatingFileHandler):
+class _GroupReadableRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """指定グループからログファイルを読み取り可能にする(所有グループ変更 + 0640)。
+
+    `group_readable_group`が指定されている場合のみ動作する(既定None=無効、従来通り)。
+    ローテーションでアクティブファイルが新しく作り直されるたびに権限を再適用しないと、
+    ローテーション直後だけ既定パーミッション(root専有)に戻ってしまうため、
+    `doRollover`後にも再適用する。
+    """
+
+    def __init__(
+        self, *args: Any, group_readable_group: str | None = None, **kwargs: Any
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._group_readable_group = group_readable_group
+        if self._group_readable_group:
+            _apply_group_readable_permissions(self.baseFilename, self._group_readable_group)
+
+    def doRollover(self) -> None:
+        super().doRollover()
+        if self._group_readable_group:
+            _apply_group_readable_permissions(self.baseFilename, self._group_readable_group)
+
+
+class _AppendOnlyRotatingFileHandler(_GroupReadableRotatingFileHandler):
     """T5-3: ログファイルへ chattr +a (append-only) を付与し、削除・過去分の改ざんを防ぐ。
 
     RotatingFileHandler のローテーションはファイルの rename を伴うが、append-only属性が
@@ -58,9 +111,13 @@ class _AppendOnlyRotatingFileHandler(logging.handlers.RotatingFileHandler):
     既存の世代ファイル（.1〜.backupCount）双方へ +a を再付与することで、tail -f的な
     追記と定期ローテーションを両立させつつ、過去分（ローテーション済み）のログも
     保護対象に含める（さもないとローテーション直後の旧世代ファイルだけ無防備になる）。
+    グループ読み取り権限(_GroupReadableRotatingFileHandler)はappend-only属性の有無に
+    関わらず併用できる(chattr +aはchmod/chownのrename/unlink拒否とは別物のため)。
     """
 
-    def __init__(self, *args: Any, chattr_path: str | None = _AUTODETECT, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, chattr_path: str | None = _AUTODETECT, **kwargs: Any
+    ) -> None:
         super().__init__(*args, **kwargs)
         # chattr_path省略時のみ自動検出。明示的にNoneを渡した場合は
         # 「chattr利用不可」を強制するテスト用の経路として扱う（他モジュールと同じ規約）。
@@ -76,7 +133,7 @@ class _AppendOnlyRotatingFileHandler(logging.handlers.RotatingFileHandler):
         if self._chattr_path:
             for target in [self.baseFilename, *self._existing_backup_paths()]:
                 _run_chattr("-a", target, self._chattr_path)
-        super().doRollover()
+        super().doRollover()  # _GroupReadableRotatingFileHandler.doRollover(グループ権限の再適用を含む)
         self._apply_append_only(self.baseFilename)
         if self._chattr_path:
             for backup_path in self._existing_backup_paths():
@@ -107,7 +164,9 @@ class _AppendOnlyRotatingFileHandler(logging.handlers.RotatingFileHandler):
             )
 
 
-def setup_event_logger(log_path: str, append_only: bool = False) -> logging.Logger:
+def setup_event_logger(
+    log_path: str, append_only: bool = False, group_readable_group: str | None = None
+) -> logging.Logger:
     """検知・遮断イベントを JSON Lines 形式で書き出す専用ロガーを構築する。
 
     指定パスに書き込めない場合（権限不足など）はカレントディレクトリ配下に
@@ -116,6 +175,11 @@ def setup_event_logger(log_path: str, append_only: bool = False) -> logging.Logg
 
     append_only=True の場合（T5-3、既定false）、ログファイルへ chattr +a を
     付与し、攻撃者による過去ログの削除・上書きを防ぐ。
+
+    group_readable_group にグループ名を指定した場合（既定None=無効）、ログファイルの
+    所有グループをそのグループに変更し0640(グループ読み取り可)にする。Watchtowerのような
+    読み取り専用の外部ツールに、root権限を持たせずログを渡すためのopt-in対応
+    （事前にそのグループをOS側で作成しておく必要がある。詳細はREADME参照）。
     """
     logger = logging.getLogger(LOGGER_NAME)
     logger.setLevel(logging.INFO)
@@ -124,13 +188,17 @@ def setup_event_logger(log_path: str, append_only: bool = False) -> logging.Logg
     if logger.handlers:
         return logger
 
-    handler_cls = _AppendOnlyRotatingFileHandler if append_only else logging.handlers.RotatingFileHandler
+    handler_cls = _AppendOnlyRotatingFileHandler if append_only else _GroupReadableRotatingFileHandler
 
     target_path = Path(log_path)
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         handler: logging.Handler = handler_cls(
-            target_path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+            target_path,
+            maxBytes=10 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+            group_readable_group=group_readable_group,
         )
     except OSError as exc:
         fallback_path = Path.cwd() / "loki-protection.log"
@@ -139,7 +207,13 @@ def setup_event_logger(log_path: str, append_only: bool = False) -> logging.Logg
             f" 代わりに {fallback_path} を使用します。",
             file=sys.stderr,
         )
-        handler = handler_cls(fallback_path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
+        handler = handler_cls(
+            fallback_path,
+            maxBytes=10 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+            group_readable_group=group_readable_group,
+        )
 
     # ファイルは JSON Lines を厳守（運用ログも JSON に包む）。
     handler.setFormatter(_JsonLinesFormatter())

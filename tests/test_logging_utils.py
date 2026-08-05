@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from loki_protection.logging_utils import (
     LOGGER_NAME,
     _AppendOnlyRotatingFileHandler,
+    _GroupReadableRotatingFileHandler,
     log_event,
     setup_event_logger,
 )
@@ -199,6 +200,123 @@ class AppendOnlyLogHandlerTest(unittest.TestCase):
             file_handlers = [h for h in logger.handlers if isinstance(h, logging.handlers.RotatingFileHandler)]
             self.assertEqual(len(file_handlers), 1)
             self.assertNotIsInstance(file_handlers[0], _AppendOnlyRotatingFileHandler)
+
+
+class GroupReadableLogHandlerTest(unittest.TestCase):
+    """ログファイルを指定グループから読み取り可能にする(所有グループ変更 + 0640)、
+    Watchtower等の外部読み取り専用ツール向けのopt-in対応。"""
+
+    def setUp(self):
+        logging.getLogger(LOGGER_NAME).handlers.clear()
+        patcher = patch("logging.handlers.SysLogHandler")
+        self.addCleanup(patcher.stop)
+        mock_syslog_handler_cls = patcher.start()
+        mock_syslog_handler_cls.LOG_DAEMON = _REAL_LOG_DAEMON
+        mock_syslog_handler_cls.return_value = logging.NullHandler()
+
+    def test_applies_chown_and_chmod_when_group_exists(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            with patch("loki_protection.logging_utils.grp.getgrnam") as mock_getgrnam, patch(
+                "loki_protection.logging_utils.os.chown"
+            ) as mock_chown, patch("loki_protection.logging_utils.os.chmod") as mock_chmod:
+                mock_getgrnam.return_value = MagicMock(gr_gid=1234)
+                handler = _GroupReadableRotatingFileHandler(
+                    str(log_path),
+                    maxBytes=10,
+                    backupCount=1,
+                    encoding="utf-8",
+                    group_readable_group="loki-protection",
+                )
+                mock_getgrnam.assert_called_once_with("loki-protection")
+                mock_chown.assert_called_once_with(str(log_path), -1, 1234)
+                mock_chmod.assert_called_once_with(str(log_path), 0o640)
+            handler.close()
+
+    def test_skips_and_warns_when_group_missing(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            with patch(
+                "loki_protection.logging_utils.grp.getgrnam", side_effect=KeyError
+            ), patch("loki_protection.logging_utils.os.chown") as mock_chown, patch(
+                "loki_protection.logging_utils.os.chmod"
+            ) as mock_chmod:
+                handler = _GroupReadableRotatingFileHandler(
+                    str(log_path),
+                    maxBytes=10,
+                    backupCount=1,
+                    encoding="utf-8",
+                    group_readable_group="no-such-group",
+                )
+                mock_chown.assert_not_called()
+                mock_chmod.assert_not_called()
+            handler.close()
+
+    def test_no_group_specified_skips_permission_changes(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            with patch("loki_protection.logging_utils.grp.getgrnam") as mock_getgrnam:
+                handler = _GroupReadableRotatingFileHandler(
+                    str(log_path), maxBytes=10, backupCount=1, encoding="utf-8"
+                )
+                mock_getgrnam.assert_not_called()
+            handler.close()
+
+    def test_permissions_reapplied_after_rollover(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            with patch("loki_protection.logging_utils.grp.getgrnam") as mock_getgrnam, patch(
+                "loki_protection.logging_utils.os.chown"
+            ) as mock_chown, patch("loki_protection.logging_utils.os.chmod") as mock_chmod:
+                mock_getgrnam.return_value = MagicMock(gr_gid=1234)
+                handler = _GroupReadableRotatingFileHandler(
+                    str(log_path),
+                    maxBytes=10,
+                    backupCount=1,
+                    encoding="utf-8",
+                    group_readable_group="loki-protection",
+                )
+                mock_chown.reset_mock()
+                mock_chmod.reset_mock()
+
+                handler.doRollover()
+
+                mock_chown.assert_called_once_with(str(log_path), -1, 1234)
+                mock_chmod.assert_called_once_with(str(log_path), 0o640)
+            handler.close()
+
+    def test_setup_event_logger_passes_group_readable_group_through(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            with patch("loki_protection.logging_utils.grp.getgrnam") as mock_getgrnam, patch(
+                "loki_protection.logging_utils.os.chown"
+            ), patch("loki_protection.logging_utils.os.chmod"):
+                mock_getgrnam.return_value = MagicMock(gr_gid=1234)
+                setup_event_logger(str(log_path), group_readable_group="loki-protection")
+
+                mock_getgrnam.assert_called_once_with("loki-protection")
+
+    def test_append_only_handler_also_applies_group_permissions(self):
+        # _AppendOnlyRotatingFileHandlerは_GroupReadableRotatingFileHandlerを継承しており、
+        # append_only=Trueでもグループ読み取り権限は併用できる。
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "loki.log"
+            with patch("loki_protection.logging_utils.grp.getgrnam") as mock_getgrnam, patch(
+                "loki_protection.logging_utils.os.chown"
+            ) as mock_chown, patch("loki_protection.logging_utils.os.chmod") as mock_chmod, patch(
+                "loki_protection.logging_utils.shutil.which", return_value=None
+            ):
+                mock_getgrnam.return_value = MagicMock(gr_gid=1234)
+                handler = _AppendOnlyRotatingFileHandler(
+                    str(log_path),
+                    maxBytes=10,
+                    backupCount=1,
+                    encoding="utf-8",
+                    group_readable_group="loki-protection",
+                )
+                mock_chown.assert_called_once_with(str(log_path), -1, 1234)
+                mock_chmod.assert_called_once_with(str(log_path), 0o640)
+            handler.close()
 
 
 if __name__ == "__main__":

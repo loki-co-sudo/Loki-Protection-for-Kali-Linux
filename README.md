@@ -171,6 +171,12 @@ T1-1のegress検知を「予防」に格上げする機能です。許可した�
   - `CAP_LINUX_IMMUTABLE` 権限が必要です（`systemd/loki-protection.service` の `CapabilityBoundingSet` には既定で含まれています）。
   - 有効化すると、ログファイルの手動削除やローテーション世代数（`backupCount=5`）を超えた古いログの自動削除にも `chattr -a` の解除が必要になる点に注意してください。
   - **検証状況**: ユニットテストは `chattr` 呼び出し自体をモック化しているため、実際の `chattr -a`/`+a` とファイル rename の相互作用（append-onlyファイルのrename拒否・O_APPENDでの書き込み継続等）は、この開発環境にroot権限で稼働できる実機が無く検証できていません（T5-2の`systemd-analyze security`と同様の制約）。導入時は非本番環境で `sudo loki-protection run` を実際に動かし、10MBを超えるログ出力でローテーションを発生させ、`lsattr` で `.log` と `.log.1`〜`.5` すべてに `a` 属性が付与されることを確認してください。
+- **`log_group_readable_group`（既定 `null`, opt-in）**: 指定したグループ名にログファイル（`log_path`）の所有グループを変更し、`0640`（グループ読み取り可）にします。ai-edr/Loki Watchtowerのような、root権限を持たない読み取り専用の外部ツールにログを渡すための対応です。
+  - **既定は `null`（無効）で、従来通りログファイルはroot専有（`rw-------`）のままです。** 有効化するかどうかは利用者の判断に委ねます。
+  - 有効化する場合、事前にグループを作成し、ログを読ませたいユーザーをそのグループに追加してください: `sudo groupadd loki-protection && sudo usermod -aG loki-protection <ユーザー名>`（反映にはログアウト/ログインが必要）。グループ名は任意（`log_group_readable_group` に指定した文字列がそのまま使われます）。
+  - 指定したグループがOS側に存在しない場合は、権限変更をスキップして警告を標準エラーに出すだけで、デーモンの起動やログ出力自体は妨げません。
+  - ローテーション（`RotatingFileHandler`）で新しいアクティブファイルが作られるたびに権限を再適用するため、ローテーション直後だけ権限が既定に戻ってしまうことはありません。`log_append_only` と併用可能です（`chattr +a` はファイルの rename/unlink を拒否するだけで、chown/chmod 自体は妨げません）。
+  - **検証状況**: ユニットテストに加え、この開発環境（非root）で実際にログファイルを作成し、`0640` かつ指定グループへの所有グループ変更が反映されることを確認済みです（本番相当のroot起動での確認は上記append-onlyと同様に未実施ですが、rootは任意のグループへchownできるため、非rootでの検証よりも制約は緩くなります）。
 
 ### Loki Hearing (ai-edr) と併用する場合の推奨設定
 
@@ -229,6 +235,7 @@ Loki が検知したイベントを、ai-edr 等の外部ツールが取り込�
   "scan_interval_sec": 1,
   "log_path": "/var/log/loki-protection.log",
   "log_append_only": false,                     // opt-in。trueでログファイルにchattr +aを付与(削除・改ざん防止)
+  "log_group_readable_group": null,             // opt-in。グループ名を指定するとログを0640+そのグループ所有にする(Watchtower等の外部ツール向け)
   "network": {
     "enabled": true,
     "whitelist_ips": ["203.0.113.10"],       // 許可するターゲット/管理IP（単一IPまたはCIDR）

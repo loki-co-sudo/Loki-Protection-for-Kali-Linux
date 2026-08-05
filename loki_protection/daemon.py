@@ -40,6 +40,7 @@ class LokiProtectionDaemon:
         self._logger = setup_event_logger(
             config.get("log_path", "/var/log/loki-protection.log"),
             append_only=config.get("log_append_only", False),
+            group_readable_group=config.get("log_group_readable_group"),
         )
         self._alert_manager = AlertManager(
             self._logger,

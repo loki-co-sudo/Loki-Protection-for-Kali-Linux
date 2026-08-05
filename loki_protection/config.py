@@ -19,6 +19,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 既定false（opt-in）。ローテーション時は一時的に-aを外し、新ファイル作成後に
     # +aを再付与する。CAP_LINUX_IMMUTABLE権限が必要（systemdユニットには既定で含まれる）。
     "log_append_only": False,
+    # ログファイルを指定グループから読み取り可能にする(所有グループ変更 + 0640)。
+    # Watchtower（複数の監視ツールのログを横断表示する読み取り専用ビューア）等、
+    # root以外の外部ツールにログを渡す用途。既定null(無効、従来通りroot専有=rw-------)。
+    # 有効にする場合は先に `sudo groupadd <グループ名>` でグループを作成し、
+    # ログを読ませたいユーザーをそのグループに追加すること（詳細はREADME参照）。
+    "log_group_readable_group": None,
     "pid_file": "/run/loki-protection.pid",
     "network": {
         "enabled": True,
