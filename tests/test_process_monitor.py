@@ -3,6 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import psutil
+
 from loki_protection.process_monitor import ProcessMonitor
 
 
@@ -71,6 +73,50 @@ class ProcessMonitorTest(unittest.TestCase):
         with patch("loki_protection.process_monitor.psutil.process_iter", return_value=procs):
             monitor._scan()
         alert_manager.alert.assert_not_called()
+
+    def test_child_of_systemd_udevd_ignored_even_with_real_exe(self):
+        # root権限で読むとudev-worker/systemd-userworkのexeは実在するバイナリを指す
+        # (systemd-udevd/systemd-userdbdの正当な子)ため、exeの有無では判別できず
+        # 親プロセス名で判定する必要がある(2026-09-19)。
+        monitor, alert_manager = _make_monitor()
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[]):
+            monitor._scan()
+        procs = [
+            _proc(160, "(udev-worker)", 0, ppid=99999, exe="/usr/bin/udevadm", cmdline=["(udev-worker)"])
+        ]
+        fake_parent = SimpleNamespace(name=lambda: "systemd-udevd")
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=procs), patch(
+            "loki_protection.process_monitor.psutil.Process", return_value=fake_parent
+        ):
+            monitor._scan()
+        alert_manager.alert.assert_not_called()
+        self.assertIn(160, monitor._known_pids)
+
+    def test_child_of_unrelated_parent_still_alerts(self):
+        # 親が監視対象外の名前なら、これまで通り通知されること(回帰確認)。
+        monitor, alert_manager = _make_monitor()
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[]):
+            monitor._scan()
+        procs = [_proc(161, "cron", 0, ppid=99999)]
+        fake_parent = SimpleNamespace(name=lambda: "bash")
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=procs), patch(
+            "loki_protection.process_monitor.psutil.Process", return_value=fake_parent
+        ):
+            monitor._scan()
+        alert_manager.alert.assert_called_once()
+
+    def test_noisy_parent_lookup_failure_does_not_crash(self):
+        # 親が既に終了している等でpsutil.Process()が例外を投げても、
+        # スキャン全体が落ちずに通常通り通知されること。
+        monitor, alert_manager = _make_monitor()
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[]):
+            monitor._scan()
+        procs = [_proc(162, "cron", 0, ppid=99999)]
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=procs), patch(
+            "loki_protection.process_monitor.psutil.Process", side_effect=psutil.NoSuchProcess(99999)
+        ):
+            monitor._scan()
+        alert_manager.alert.assert_called_once()
 
     def test_new_non_root_process_ignored(self):
         monitor, alert_manager = _make_monitor()

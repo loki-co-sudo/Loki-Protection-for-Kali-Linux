@@ -11,6 +11,13 @@ import psutil
 
 from .alerting import AlertManager
 
+# systemd自身が管理する短命ワーカープールの親プロセス名。これらの子(systemd-userwork:,
+# (udev-worker)等)はroot権限で1秒間隔のスキャンのたびに大量生成・消滅するため、
+# 新規root権限プロセスとして通知するとノイズになる。子のexeは(root権限なら)実在する
+# 正当なバイナリを指すため「exeの有無」では判別できず、親の正体で判定する必要がある
+# (2026-09-19、実機でsudo実行時のみexeが見えることを確認して特定)。
+_NOISY_PARENT_NAMES = {"systemd-udevd", "systemd-userdbd"}
+
 
 class ProcessMonitor(threading.Thread):
     def __init__(
@@ -69,6 +76,12 @@ class ProcessMonitor(threading.Thread):
                 current_root_pids.add(pid)
 
                 if not self._baseline_done or pid in self._known_pids:
+                    continue
+
+                if self._has_noisy_parent(info.get("ppid")):
+                    # 通知はしないが、既知pidには入れて以降のスキャンで親を
+                    # 再確認し続けないようにする(このプロセス自身は短命ですぐ消える)。
+                    self._known_pids.add(pid)
                     continue
 
                 self._known_pids.add(pid)
@@ -132,6 +145,14 @@ class ProcessMonitor(threading.Thread):
                 message=f"{cmd_str} (PID {pid}) がroot権限で起動しました",
                 details={"pid": pid, "ppid": ppid, "name": name, "cmdline": cmd_str},
             )
+
+    def _has_noisy_parent(self, ppid: int | None) -> bool:
+        if ppid is None:
+            return False
+        try:
+            return psutil.Process(ppid).name() in _NOISY_PARENT_NAMES
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            return False
 
     def _is_suspicious(self, name: str, cmdline: list[str]) -> bool:
         if name.lower() in self._suspicious_names:
