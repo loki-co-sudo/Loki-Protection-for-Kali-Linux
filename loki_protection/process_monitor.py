@@ -57,6 +57,14 @@ class ProcessMonitor(threading.Thread):
                 # euid=0）を見逃すため、realとeffectiveのどちらかがrootなら監査対象とする
                 if uids is None or (uids.real != 0 and uids.effective != 0):
                     continue
+                # カーネルスレッド(kthreadd[PID 2]の子)、またはバッキングとなる実行ファイルを
+                # 持たないプロセス(kworker・udev-worker・systemd-userwork等の短命なワーカー)は
+                # 監視対象から除外する。これらは通常運用でも常時大量に生成・消滅するため、
+                # 全件を「新規root権限プロセス」として通知すると実質的なノイズにしかならず、
+                # 本来検知したい不審プロセスの通知が埋もれてしまう(2026-09-19、実機で確認)。
+                if info.get("ppid") == 2 or not info.get("exe"):
+                    continue
+
                 pid = info["pid"]
                 current_root_pids.add(pid)
 

@@ -6,7 +6,11 @@ from unittest.mock import MagicMock, patch
 from loki_protection.process_monitor import ProcessMonitor
 
 
-def _proc(pid, name, uid, cmdline=None, ppid=1, exe=None, euid=None):
+def _proc(pid, name, uid, cmdline=None, ppid=1, exe=..., euid=None):
+    # 既定では「実体を持つ普通のプロセス」を模して/usr/bin/<name>を入れる。
+    # カーネルスレッド(exeなし)を模したいテストは明示的に exe=None / "" を渡す。
+    if exe is ...:
+        exe = f"/usr/bin/{name}"
     info = {
         "pid": pid,
         "name": name,
@@ -41,6 +45,29 @@ class ProcessMonitorTest(unittest.TestCase):
     def test_baseline_scan_does_not_alert(self):
         monitor, alert_manager = _make_monitor()
         procs = [_proc(100, "sshd", 0), _proc(101, "nginx", 0)]
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=procs):
+            monitor._scan()
+        alert_manager.alert.assert_not_called()
+
+    def test_kernel_thread_child_of_kthreadd_ignored(self):
+        # kworker等はkthreadd(PID 2)の子として大量に生成・消滅するため、
+        # 監視対象から除外してノイズにしない(2026-09-19)。
+        monitor, alert_manager = _make_monitor()
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[]):
+            monitor._scan()
+        procs = [_proc(150, "kworker/9:3", 0, ppid=2, exe=None)]
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=procs):
+            monitor._scan()
+        alert_manager.alert.assert_not_called()
+        self.assertNotIn(150, monitor._known_pids)
+
+    def test_process_without_backing_executable_ignored(self):
+        # udev-worker・systemd-userwork等、kthreadd直下ではないが実行ファイルの実体を
+        # 持たない短命なワーカーも同様にノイズになるため除外する(2026-09-19)。
+        monitor, alert_manager = _make_monitor()
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[]):
+            monitor._scan()
+        procs = [_proc(151, "(udev-worker)", 0, ppid=99999, exe="")]
         with patch("loki_protection.process_monitor.psutil.process_iter", return_value=procs):
             monitor._scan()
         alert_manager.alert.assert_not_called()
