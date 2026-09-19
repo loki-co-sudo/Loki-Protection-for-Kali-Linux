@@ -111,7 +111,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # "python3" に自己一致してCritical誤報が出る（起動のたびに毎回発報される）。
         # exeパスは常に /usr/bin/python3 になり ignore_paths は一致しないため、
         # ai-edrと同様の理由で ignore_cmdline_substrings に自身の絶対パスを既定登録する。
-        "ignore_cmdline_substrings": ["/usr/local/bin/loki-protection"],
+        # loki-killswitchも同じくpython3経由で常駐するため、併用時の誤検知を避けるため
+        # 既定で除外する（2026-09-19、実機でloki-killswitchがsuspicious_root_process
+        # Critical通知の連打を引き起こすことを確認）。
+        "ignore_cmdline_substrings": [
+            "/usr/local/bin/loki-protection",
+            "/usr/local/bin/loki-killswitch",
+        ],
     },
     "notification": {
         "enabled": True,

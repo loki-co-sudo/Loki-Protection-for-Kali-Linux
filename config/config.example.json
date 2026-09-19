@@ -46,7 +46,7 @@
     "log_all_root_spawns": true,
     "alert_on_suspicious_only": true,
     "ignore_paths": [],
-    "ignore_cmdline_substrings": ["/usr/local/bin/loki-protection"]
+    "ignore_cmdline_substrings": ["/usr/local/bin/loki-protection", "/usr/local/bin/loki-killswitch"]
   },
   "notification": {
     "enabled": true
