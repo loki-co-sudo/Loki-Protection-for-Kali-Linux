@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from loki_protection.config import DEFAULT_CONFIG, init_default_config, load_config, save_config
+from loki_protection.config import DEFAULT_CONFIG, DEFAULT_CONFIG_PATH, init_default_config, load_config, save_config
 
 
 class ConfigTest(unittest.TestCase):
@@ -47,6 +47,30 @@ class ConfigTest(unittest.TestCase):
             init_default_config(path, force=False)
             reloaded = load_config(path)
             self.assertEqual(reloaded["network"]["whitelist_ips"], ["1.1.1.1"])
+
+
+class AuthorizedFlowsConfigTest(unittest.TestCase):
+    def test_defaults_enable_the_feature_with_one_hour_default_and_24_hour_cap(self):
+        flows = DEFAULT_CONFIG["network"]["authorized_flows"]
+        self.assertTrue(flows["enabled"])
+        self.assertEqual(flows["default_ttl_sec"], 3600)
+        self.assertEqual(flows["max_ttl_sec"], 86400)
+        self.assertEqual(flows["state_path"], "/var/lib/loki-protection/authorized-flows.json")
+
+    def test_existing_user_config_without_the_key_still_loads_with_defaults(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps({"network": {"whitelist_ips": ["203.0.113.10"]}}), encoding="utf-8")
+            config = load_config(path)
+            self.assertEqual(config["network"]["whitelist_ips"], ["203.0.113.10"])
+            self.assertTrue(config["network"]["authorized_flows"]["enabled"])
+
+    def test_state_path_lives_outside_config_json_and_watched_paths(self):
+        # config.json に許可を書くと整合性監視のアラートやimmutable/restoreと衝突するため、
+        # 状態ファイルは別パスで、既定の監視対象にも含まれない
+        state = DEFAULT_CONFIG["network"]["authorized_flows"]["state_path"]
+        self.assertFalse(any(state.startswith(w) for w in DEFAULT_CONFIG["integrity"]["watch_paths"]))
+        self.assertNotEqual(state, DEFAULT_CONFIG_PATH)
 
 
 if __name__ == "__main__":

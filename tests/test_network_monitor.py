@@ -1,10 +1,14 @@
+import os
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import psutil
 
+from loki_protection.authorized_flows import FlowManager, FlowStore
 from loki_protection.conntrack_backend import ConntrackEventSource
 from loki_protection.network_monitor import NetworkMonitor
 
@@ -462,6 +466,173 @@ class NetworkMonitorConntrackBackendTest(unittest.TestCase):
         alert_manager.alert.assert_called_once()
         self.assertEqual(alert_manager.alert.call_args.kwargs["event_type"], "unknown_inbound_connection")
         firewall.block_ip.assert_called_once_with("198.51.100.1", comment="loki-protection:auto-block")
+
+
+class _FlowFirewall:
+    """FlowManager が使うUFWの代役（ルールの作成・削除を記録するだけ）。"""
+
+    def allow_flow(self, src, port, comment):
+        return True
+
+    def delete_flow(self, src, port):
+        return True
+
+    def list_rules(self):
+        return []
+
+
+class NetworkMonitorAuthorizedFlowTest(unittest.TestCase):
+    """2026-10-02の誤遮断の再現: UFWで許可した Surface(192.168.40.39)→8765/tcp を、自動遮断が
+    送信元IP全体のDENYで潰した。許可フローに一致する通信だけを遮断対象から外し、それ以外は
+    従来の検知ポリシーのまま評価する。"""
+
+    SURFACE = "192.168.40.39"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state_path = Path(self._tmp.name) / "flows.json"
+        self.store = FlowStore(self.state_path)
+        self.manager = FlowManager(self.store, _FlowFirewall())
+
+    def _monitor(self):
+        monitor, alert_manager, firewall = _make_monitor()
+        monitor._flows = self.store
+        return monitor, alert_manager, firewall
+
+    def _scan_inbound(self, monitor, peer_ip, local_port, listen_ports=(8765, 4444)):
+        listens = [_conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", p)) for p in listen_ports]
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=listens):
+            monitor._scan()  # baseline
+        inbound = _conn(
+            psutil.CONN_ESTABLISHED, laddr=_addr("192.168.40.118", local_port), raddr=_addr(peer_ip, 55013)
+        )
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[*listens, inbound]):
+            with patch.object(NetworkMonitor, "_safe_proc_name", return_value="python3"):
+                monitor._scan()
+
+    def test_unauthorized_peer_is_still_blocked_as_before(self):
+        monitor, alert_manager, firewall = self._monitor()
+        self._scan_inbound(monitor, self.SURFACE, 8765)
+        firewall.block_ip.assert_called_once_with(self.SURFACE, comment="loki-protection:auto-block")
+
+    def test_authorized_source_and_port_is_not_blocked_and_is_logged_quietly(self):
+        self.manager.add(self.SURFACE, 8765)
+        monitor, alert_manager, firewall = self._monitor()
+        self._scan_inbound(monitor, self.SURFACE, 8765)
+
+        firewall.block_ip.assert_not_called()
+        alert_manager.alert.assert_called_once()
+        kwargs = alert_manager.alert.call_args.kwargs
+        self.assertEqual(kwargs["event_type"], "authorized_flow_connection")
+        self.assertEqual(kwargs["severity"], "info")
+        self.assertFalse(kwargs["notify"])
+        self.assertEqual(kwargs["details"]["local_port"], 8765)
+
+    def test_authorized_flow_is_logged_once_per_cooldown_not_every_scan(self):
+        self.manager.add(self.SURFACE, 8765)
+        monitor, alert_manager, _ = self._monitor()
+        self._scan_inbound(monitor, self.SURFACE, 8765)
+        # 新しい接続（別の送信元ポート）が来ても、クールダウン中は重複して記録しない
+        listens = [_conn(psutil.CONN_LISTEN, laddr=_addr("0.0.0.0", 8765))]
+        again = _conn(psutil.CONN_ESTABLISHED, laddr=_addr("192.168.40.118", 8765), raddr=_addr(self.SURFACE, 55014))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[*listens, again]):
+            monitor._scan()
+        self.assertEqual(alert_manager.alert.call_count, 1)
+
+    def test_same_source_on_another_port_is_evaluated_by_the_existing_policy(self):
+        # 8765だけを許可。同じIPが別ポート(4444)へ来たら、新しい特別ルールではなく、
+        # 従来どおり「未知のIP」として検知・遮断される。
+        self.manager.add(self.SURFACE, 8765)
+        monitor, alert_manager, firewall = self._monitor()
+        self._scan_inbound(monitor, self.SURFACE, 4444)
+        firewall.block_ip.assert_called_once_with(self.SURFACE, comment="loki-protection:auto-block")
+        self.assertEqual(alert_manager.alert.call_args.kwargs["event_type"], "unknown_inbound_connection")
+
+    def test_another_source_on_the_authorized_port_is_blocked(self):
+        self.manager.add(self.SURFACE, 8765)
+        monitor, _, firewall = self._monitor()
+        self._scan_inbound(monitor, "192.168.40.117", 8765)
+        firewall.block_ip.assert_called_once_with("192.168.40.117", comment="loki-protection:auto-block")
+
+    def test_expired_flow_no_longer_protects_the_connection(self):
+        flow = self.manager.add(self.SURFACE, 8765, ttl_sec=60)
+        store = FlowStore(self.state_path, clock=lambda: flow.expires_at + 1)  # 期限後
+        monitor, _, firewall = self._monitor()
+        monitor._flows = store
+        self._scan_inbound(monitor, self.SURFACE, 8765)
+        firewall.block_ip.assert_called_once()
+
+    def test_corrupt_state_file_fails_closed_and_blocking_continues(self):
+        self.manager.add(self.SURFACE, 8765)
+        self.state_path.write_text("{corrupt", encoding="utf-8")
+        os.chmod(self.state_path, 0o600)
+        monitor, _, firewall = self._monitor()
+        monitor._flows = FlowStore(self.state_path)
+        self._scan_inbound(monitor, self.SURFACE, 8765)
+        firewall.block_ip.assert_called_once()
+
+    def test_ipv4_mapped_peer_matches_the_ipv4_flow(self):
+        self.manager.add(self.SURFACE, 8765)
+        monitor, _, firewall = self._monitor()
+        self._scan_inbound(monitor, "::ffff:" + self.SURFACE, 8765)
+        firewall.block_ip.assert_not_called()
+
+    def test_without_a_flow_store_behaviour_is_unchanged(self):
+        monitor, _, firewall = _make_monitor()  # 設定キー無し=許可フロー無効
+        self.assertIsNone(monitor._flows)
+        self._scan_inbound(monitor, self.SURFACE, 8765)
+        firewall.block_ip.assert_called_once()
+
+    def test_enabled_by_config_builds_a_store_at_the_configured_path(self):
+        monitor, _, _ = _make_monitor(authorized_flows={"enabled": True, "state_path": str(self.state_path)})
+        self.assertIsNotNone(monitor._flows)
+        self.assertEqual(monitor._flows.path, self.state_path)
+
+    def test_trusted_peer_never_reaches_the_flow_check(self):
+        monitor, _, firewall = self._monitor()
+        monitor._flows = MagicMock()
+        self._scan_inbound(monitor, "127.0.0.1", 8765)
+        monitor._flows.match.assert_not_called()
+        firewall.block_ip.assert_not_called()
+
+
+class NetworkMonitorIPv4MappedTrustTest(unittest.TestCase):
+    """デュアルスタックのソケットはIPv4クライアントを ::ffff:a.b.c.d で報告する。バージョン違いの
+    ipaddress比較は常にFalseのため、正規化しないと信頼済みの相手まで未知のIPとして遮断される
+    （2026-10-02の実機UFWに ::ffff:127.0.0.1 のDENYが残っていた）。"""
+
+    def test_mapped_loopback_is_trusted(self):
+        monitor, _, _ = _make_monitor()
+        self.assertTrue(monitor._is_trusted("::ffff:127.0.0.1"))
+
+    def test_mapped_whitelisted_ip_and_cidr_are_trusted(self):
+        monitor, _, _ = _make_monitor(whitelist_ips=["203.0.113.10", "198.51.100.0/24"])
+        self.assertTrue(monitor._is_trusted("::ffff:203.0.113.10"))
+        self.assertTrue(monitor._is_trusted("::ffff:198.51.100.77"))
+
+    def test_mapped_untrusted_ip_is_still_untrusted(self):
+        monitor, _, _ = _make_monitor()
+        self.assertFalse(monitor._is_trusted("::ffff:192.168.40.117"))
+
+    def test_mapped_ssh_session_ip_is_protected(self):
+        monitor, _, _ = _make_monitor(protect_active_ssh_sessions_on_start=True)
+        ssh = _conn(psutil.CONN_ESTABLISHED, laddr=_addr("::ffff:192.168.40.118", 22),
+                    raddr=_addr("::ffff:192.168.40.50", 40000))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[ssh]):
+            monitor._protect_active_ssh_sessions()
+        self.assertTrue(monitor._is_trusted("192.168.40.50"))
+        self.assertTrue(monitor._is_trusted("::ffff:192.168.40.50"))
+
+    def test_mapped_loopback_inbound_is_not_blocked(self):
+        monitor, _, firewall = _make_monitor()
+        listen = _conn(psutil.CONN_LISTEN, laddr=_addr("::", 8765))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen]):
+            monitor._scan()
+        inbound = _conn(psutil.CONN_ESTABLISHED, laddr=_addr("::", 8765), raddr=_addr("::ffff:127.0.0.1", 50000))
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[listen, inbound]):
+            monitor._scan()
+        firewall.block_ip.assert_not_called()
 
 
 if __name__ == "__main__":

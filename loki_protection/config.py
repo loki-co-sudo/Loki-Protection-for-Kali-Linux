@@ -64,6 +64,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # デスクトップ通知だけが止まる（アラート疲れ対策。検知能力は落とさない）。
             "notify": True,
         },
+        # 許可フロー（Authorized Flow）: 明示的に許可した「単一の送信元IP + 単一のTCPポート」
+        # だけを、期限付きで自動遮断の対象から外す。送信元IP全体を信頼する whitelist_ips とは
+        # 別物で、許可フロー以外の通信は従来どおり評価される。管理は
+        # `loki-protection allow-flow add/list/remove`（状態は config.json ではなく state_path
+        # に保存するため、整合性監視のアラートや protection_mode と衝突しない）。
+        "authorized_flows": {
+            "enabled": True,
+            "state_path": "/var/lib/loki-protection/authorized-flows.json",
+            "default_ttl_sec": 3600,
+            # 24時間(86400)を超える値を書いても、実装側で86400に切り詰められる
+            "max_ttl_sec": 86400,
+            # デーモン内の補助回収スレッドの間隔（独立した回収系はsystemd timer）
+            "reap_interval_sec": 30,
+        },
         # T2-1: default-deny inbound（既定false、opt-in）。trueの場合、起動時にUFWで
         # whitelist_ips/trusted_networks/起動時アクティブSSHセッション元以外からの
         # 新規inbound接続を拒否するベースラインを適用し、停止時に必ず原状復帰する。

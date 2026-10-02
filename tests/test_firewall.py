@@ -235,5 +235,88 @@ class FirewallControllerTest(unittest.TestCase):
                 mock_run.assert_called_once()
 
 
+class FirewallFlowRuleTest(unittest.TestCase):
+    """許可フロー用のルールは、単一IP・単一TCPポートに限定され、全許可にならない。"""
+
+    def _fw(self):
+        fw = FirewallController(dry_run=False)
+        fw._ufw_path = "/usr/sbin/ufw"
+        return fw
+
+    def test_allow_flow_builds_a_single_ip_single_port_tcp_rule(self):
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as run:
+                run.return_value = MagicMock(returncode=0, stderr="")
+                self.assertTrue(self._fw().allow_flow("192.168.40.39", 8765, "loki-protection:flow:abc"))
+                self.assertEqual(
+                    run.call_args[0][0],
+                    ["/usr/sbin/ufw", "allow", "in", "proto", "tcp", "from", "192.168.40.39", "to", "any",
+                     "port", "8765", "comment", "loki-protection:flow:abc"],
+                )
+                self.assertNotIn("shell", run.call_args[1])
+
+    def test_delete_flow_uses_the_same_rule_spec(self):
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as run:
+                run.return_value = MagicMock(returncode=0, stderr="")
+                self.assertTrue(self._fw().delete_flow("192.168.40.39", 8765))
+                self.assertEqual(
+                    run.call_args[0][0],
+                    ["/usr/sbin/ufw", "delete", "allow", "in", "proto", "tcp", "from", "192.168.40.39", "to", "any",
+                     "port", "8765"],
+                )
+
+    def test_flow_rules_reject_cidr_and_bad_ports(self):
+        fw = self._fw()
+        with patch("loki_protection.firewall.subprocess.run") as run:
+            for call in (
+                lambda: fw.allow_flow("192.168.40.0/24", 8765, "c"),
+                lambda: fw.allow_flow("any", 8765, "c"),
+                lambda: fw.allow_flow("192.168.40.39", 0, "c"),
+                lambda: fw.allow_flow("192.168.40.39", 70000, "c"),
+                lambda: fw.allow_flow("192.168.40.39", "8765", "c"),
+                lambda: fw.allow_flow("192.168.40.39", True, "c"),
+                lambda: fw.delete_flow("192.168.40.39", "80;reboot"),
+            ):
+                with self.assertRaises(FirewallError):
+                    call()
+            run.assert_not_called()
+
+    def test_dry_run_flow_operations_do_not_touch_ufw(self):
+        fw = FirewallController(dry_run=True)
+        fw._ufw_path = "/usr/sbin/ufw"
+        with patch("loki_protection.firewall.subprocess.run") as run:
+            self.assertTrue(fw.allow_flow("192.168.40.39", 8765, "c"))
+            self.assertTrue(fw.delete_flow("192.168.40.39", 8765))
+            self.assertIsNone(fw.list_rules())
+            run.assert_not_called()
+
+    def test_list_rules_returns_status_lines_or_none_on_failure(self):
+        fw = self._fw()
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as run:
+                run.return_value = MagicMock(returncode=0, stdout="Status: active\n\n8765/tcp ALLOW IN 1.2.3.4\n")
+                self.assertEqual(fw.list_rules()[0], "Status: active")
+                run.return_value = MagicMock(returncode=1, stdout="")
+                self.assertIsNone(fw.list_rules())
+                run.side_effect = OSError("no ufw")
+                self.assertIsNone(fw.list_rules())
+
+    def test_existing_block_and_unblock_commands_are_unchanged(self):
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as run:
+                run.return_value = MagicMock(returncode=0, stderr="")
+                self._fw().block_ip("198.51.100.1", comment="loki-protection:auto-block")
+                self.assertEqual(
+                    run.call_args[0][0],
+                    ["/usr/sbin/ufw", "insert", "1", "deny", "from", "198.51.100.1", "to", "any",
+                     "comment", "loki-protection:auto-block"],
+                )
+                self._fw().unblock_ip("198.51.100.1")
+                self.assertEqual(
+                    run.call_args[0][0], ["/usr/sbin/ufw", "delete", "deny", "from", "198.51.100.1", "to", "any"]
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

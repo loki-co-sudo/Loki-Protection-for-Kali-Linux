@@ -74,6 +74,46 @@ class FirewallController:
         cmd = self._build_cmd(["allow", "from", validated, "to", "any", "comment", comment])
         return self._run(cmd)
 
+    def allow_flow(self, src: str, port: int, comment: str) -> bool:
+        """許可フロー用: 単一の送信元IPから自ホストの単一TCPポートへのinboundだけを許可する。
+
+        `allow_from()` と違い、ポートとプロトコルを必ず限定する（送信元IP全体の許可にはしない）。
+        """
+        validated = self._validate_ip(src)
+        cmd = self._build_cmd(
+            ["allow", "in", "proto", "tcp", "from", validated, "to", "any", "port", str(self._validate_port(port)),
+             "comment", comment]
+        )
+        return self._run(cmd)
+
+    def delete_flow(self, src: str, port: int) -> bool:
+        """許可フローのALLOWルールを削除する。ルールが既に無い場合もufwは正常終了する（冪等）。"""
+        validated = self._validate_ip(src)
+        cmd = self._build_cmd(
+            ["delete", "allow", "in", "proto", "tcp", "from", validated, "to", "any", "port",
+             str(self._validate_port(port))]
+        )
+        return self._run(cmd)
+
+    def list_rules(self) -> list[str] | None:
+        """`ufw status` の行を返す（読み取り専用）。取得できなければ None。
+
+        dry_run では何も実行せず None を返す（`--dry-run` はUFWに一切触れない約束のため。
+        is_active() と違い、これは起動時の回収・テストから呼ばれるため）。
+        """
+        if self._ufw_path is None or self._dry_run:
+            return None
+        cmd = [self._ufw_path, "status"]
+        if os.geteuid() != 0:
+            cmd = ["sudo", *cmd]
+        try:
+            result = subprocess.run(cmd, check=False, timeout=10, capture_output=True, text=True)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if result.returncode != 0:
+            return None
+        return result.stdout.splitlines()
+
     def set_default_deny_incoming(self, deny: bool) -> bool:
         """UFWのデフォルトinboundポリシーを変更する（deny=Trueでdefault-deny incoming）。"""
         policy = "deny" if deny else "allow"
@@ -120,6 +160,12 @@ class FirewallController:
             return str(ipaddress.ip_network(value, strict=False))
         except ValueError as exc:
             raise FirewallError(f"不正なIP/CIDRです: {value!r}") from exc
+
+    @staticmethod
+    def _validate_port(port: int) -> int:
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise FirewallError(f"不正なポートです: {port!r}")
+        return port
 
     def _validate_ip(self, ip: str) -> str:
         try:

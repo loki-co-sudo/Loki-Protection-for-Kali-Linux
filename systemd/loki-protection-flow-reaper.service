@@ -1,0 +1,16 @@
+[Unit]
+Description=Loki Protection - expired authorized-flow reaper (single pass)
+# デーモン(loki-protection.service)とは独立。デーモンが停止・異常終了していても、
+# 期限切れの許可フローのUFWルールを閉じる最後の砦として、timerから1分ごとに呼ばれる。
+After=ufw.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/loki-protection --config /etc/loki-protection/config.json allow-flow reap
+User=root
+NoNewPrivileges=true
+PrivateTmp=true
+# ufw(/etc/ufw, /lib/ufw)・状態ファイル(/var/lib)・ログ(/var/log)へ書き込めればよい。
+# ※ 実機のsystemd下での動作は未検証（README「許可フロー」の適用手順を参照）。
+ProtectSystem=full
+ReadWritePaths=-/etc/ufw -/var/lib/loki-protection -/var/log

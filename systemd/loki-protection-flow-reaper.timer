@@ -1,0 +1,11 @@
+[Unit]
+Description=Loki Protection - run the expired authorized-flow reaper every minute
+
+[Timer]
+# 起動直後（再起動後もUFWルールは残るため）にも1回実行し、以後1分間隔で回収する
+OnBootSec=30s
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

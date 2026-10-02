@@ -14,6 +14,9 @@ def _make_config(tmp_dir: str) -> dict:
 
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["network"]["enabled"] = False
+    # 許可フローの回収はUFWと状態ファイル(/var/lib)に触れるため、既存のライフサイクル系テストでは
+    # 無効にする（許可フロー自体は tests/test_authorized_flows.py で検証する）
+    cfg["network"]["authorized_flows"]["enabled"] = False
     cfg["integrity"]["enabled"] = False
     cfg["process"]["enabled"] = False
     cfg["notification"]["enabled"] = False
@@ -131,6 +134,71 @@ class DaemonConfigPathWiringTest(unittest.TestCase):
                 self.assertIn(str(config_path), integrity_threads[0]._watch_paths)
             finally:
                 daemon.stop()
+
+
+class DaemonAuthorizedFlowTest(unittest.TestCase):
+    """起動時・停止時に期限切れの許可フローを回収する（停止中に切れた許可を残さない）。"""
+
+    def _daemon(self, tmp):
+        cfg = _make_config(tmp)
+        state = Path(tmp) / "flows.json"
+        cfg["network"]["authorized_flows"].update({"enabled": True, "state_path": str(state)})
+        daemon = LokiProtectionDaemon(cfg, dry_run=True, crash_marker_path=Path(tmp) / "alive")
+        daemon._alert_manager = MagicMock()
+        return daemon, state
+
+    @staticmethod
+    def _write_flow(state, expires_at):
+        import json
+
+        state.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "flows": [
+                        {"id": "x", "src": "192.168.40.39", "port": 8765, "proto": "tcp",
+                         "created_at": 0.0, "expires_at": expires_at, "comment": ""}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(state, 0o600)
+
+    def _event_types(self, daemon):
+        return [c.kwargs["event_type"] for c in daemon._alert_manager.alert.call_args_list]
+
+    def test_flow_that_expired_while_the_daemon_was_down_is_reaped_at_start(self):
+        import json
+
+        with TemporaryDirectory() as tmp:
+            daemon, state = self._daemon(tmp)
+            self._write_flow(state, expires_at=1.0)  # 停止中に期限が切れた
+            daemon.start(foreground=False)
+            try:
+                self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["flows"], [])
+                self.assertIn("authorized_flow_expired", self._event_types(daemon))
+            finally:
+                daemon.stop()
+
+    def test_flow_that_expires_while_running_is_reaped_at_stop(self):
+        import json
+        import time
+
+        with TemporaryDirectory() as tmp:
+            daemon, state = self._daemon(tmp)
+            self._write_flow(state, expires_at=time.time() + 3600)
+            daemon.start(foreground=False)
+            self.assertEqual(len(json.loads(state.read_text(encoding="utf-8"))["flows"]), 1, "期限内は残る")
+            self._write_flow(state, expires_at=1.0)  # 稼働中に期限切れ（補助スレッドの周期より前に停止）
+            daemon.stop()
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["flows"], [])
+
+    def test_disabled_by_config_creates_no_reaper(self):
+        with TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp)
+            daemon = LokiProtectionDaemon(cfg, dry_run=True, crash_marker_path=Path(tmp) / "alive")
+            self.assertIsNone(daemon._flow_manager)
 
 
 if __name__ == "__main__":

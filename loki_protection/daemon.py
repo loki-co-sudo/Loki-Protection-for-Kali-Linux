@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .alerting import AlertManager
+from .authorized_flows import DEFAULT_STATE_PATH, FlowManager, FlowReaper, FlowStore
 from .default_deny import DefaultDenyController
 from .event_export import EventExporter
 from .firewall import FirewallController
@@ -51,6 +52,7 @@ class LokiProtectionDaemon:
         self._default_deny = DefaultDenyController(
             self._firewall, self._config, logger=self._logger, dry_run=dry_run
         )
+        self._flow_manager = self._build_flow_manager(config, self._firewall, self._logger)
         # T5-1: systemd Restart=always/WatchdogSec と連携し、SIGKILL・ハング後の
         # 自動再起動をCriticalログに残す（詳細は sd_watchdog.py 参照）
         self._crash_marker = CrashMarker(marker_path=crash_marker_path)
@@ -102,6 +104,20 @@ class LokiProtectionDaemon:
                     else "セルフロックアウト防止のため適用をスキップしました（ログを確認してください）"
                 ),
             )
+
+        if self._flow_manager is not None:
+            # 起動時に期限切れの許可と孤児ルールを回収する（停止中に期限が切れた許可が、
+            # 再起動後もUFWに残り続けないようにする）。以後は補助スレッドが定期的に回収する。
+            flows_cfg = self._config.get("network", {}).get("authorized_flows", {})
+            reaper = FlowReaper(
+                self._flow_manager,
+                self._alert_manager,
+                self._stop_event,
+                interval_sec=flows_cfg.get("reap_interval_sec", 30),
+                logger=self._logger,
+            )
+            reaper.reap_once()
+            self._threads.append(reaper)
 
         if self._config.get("network", {}).get("enabled", True):
             self._threads.append(
@@ -162,6 +178,14 @@ class LokiProtectionDaemon:
         for t in self._threads:
             t.join(timeout=10)
         self._default_deny.restore()
+        if self._flow_manager is not None:
+            # 停止時にも期限切れを回収する。停止中・異常終了中の回収は、デーモンから独立した
+            # systemd timer（loki-protection-flow-reaper.timer）が担う。
+            try:
+                result = self._flow_manager.reap()
+                FlowReaper.report(self._alert_manager, result, set())
+            except Exception as exc:
+                self._logger.warning(f"停止時の許可フロー回収に失敗しました: {exc}")
         self._alert_manager.alert(
             event_type="daemon_stop",
             severity="low",
@@ -170,6 +194,20 @@ class LokiProtectionDaemon:
         )
         self._remove_pid_file()
         self._crash_marker.mark_clean_stop()
+
+    @staticmethod
+    def _build_flow_manager(config: dict[str, Any], firewall: FirewallController, logger: Any) -> FlowManager | None:
+        flows_cfg = config.get("network", {}).get("authorized_flows", {})
+        if not flows_cfg.get("enabled", False):
+            return None
+        store = FlowStore(flows_cfg.get("state_path", DEFAULT_STATE_PATH), logger=logger)
+        return FlowManager(
+            store,
+            firewall,
+            logger=logger,
+            default_ttl_sec=flows_cfg.get("default_ttl_sec", 3600),
+            max_ttl_sec=flows_cfg.get("max_ttl_sec", 86400),
+        )
 
     @staticmethod
     def _build_event_exporter(config: dict[str, Any], logger: Any = None) -> EventExporter | None:

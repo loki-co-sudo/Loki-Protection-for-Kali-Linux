@@ -10,11 +10,22 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .authorized_flows import (
+    DEFAULT_STATE_PATH,
+    MAX_TTL_SEC,
+    FlowError,
+    FlowManager,
+    FlowReaper,
+    FlowStore,
+    parse_ttl,
+)
 from .config import DEFAULT_CONFIG_PATH, init_default_config, load_config, save_config
 from .daemon import LokiProtectionDaemon
 from .firewall import FirewallController, FirewallError
 
 _SYSTEMD_UNIT_NAME = "loki-protection.service"
+_FLOW_REAPER_UNITS = ("loki-protection-flow-reaper.service", "loki-protection-flow-reaper.timer")
+_FLOW_REAPER_TIMER = "loki-protection-flow-reaper.timer"
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -47,6 +58,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_wl_rm = wl_sub.add_parser("remove")
     p_wl_rm.add_argument("ip")
     wl_sub.add_parser("list")
+
+    p_flow = sub.add_parser(
+        "allow-flow",
+        help="許可フロー（単一の送信元IP + 単一のTCPポートを期限付きで自動遮断の対象外にする）を管理する",
+    )
+    flow_sub = p_flow.add_subparsers(dest="flow_command", required=True)
+    p_flow_add = flow_sub.add_parser("add", help="許可フローを追加する（UFWの許可ルールも追加する）")
+    p_flow_add.add_argument("ip", help="送信元IP（単一IPのみ。CIDRは不可）")
+    p_flow_add.add_argument("port", help="自ホスト側のTCPポート（単一）")
+    p_flow_add.add_argument("--ttl", default=None, help="有効期間（例: 30m, 1h。既定1時間、上限24時間）")
+    p_flow_add.add_argument("--comment", default="", help="メモ（状態ファイルにのみ記録）")
+    p_flow_add.add_argument("--dry-run", action="store_true")
+    p_flow_rm = flow_sub.add_parser("remove", help="許可フローを取り消す（UFWの許可ルールも削除する）")
+    p_flow_rm.add_argument("ip")
+    p_flow_rm.add_argument("port")
+    p_flow_rm.add_argument("--dry-run", action="store_true")
+    flow_sub.add_parser("list", help="許可フローの一覧")
+    p_flow_reap = flow_sub.add_parser(
+        "reap", help="期限切れの許可とタグ付き孤児ルールを閉じる（systemd timerから定期実行される）"
+    )
+    p_flow_reap.add_argument("--dry-run", action="store_true")
+
+    sub.add_parser(
+        "install-flow-reaper",
+        help="許可フローの期限切れ回収timerをsystemdへ登録する（要root。allow-flow addの前提）",
+    )
 
     sub.add_parser("test-notify", help="デスクトップ通知の動作確認を行う")
 
@@ -83,6 +120,10 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_unblock(args)
         if args.command == "whitelist":
             return _cmd_whitelist(args)
+        if args.command == "allow-flow":
+            return _cmd_allow_flow(args)
+        if args.command == "install-flow-reaper":
+            return _cmd_install_flow_reaper(args)
         if args.command == "test-notify":
             return _cmd_test_notify(args)
         if args.command == "install-service":
@@ -206,6 +247,148 @@ def _cmd_whitelist(args: argparse.Namespace) -> int:
         return 0
 
     return 1
+
+
+def _is_root() -> bool:
+    return os.geteuid() == 0
+
+
+def _flow_reaper_timer_active() -> bool:
+    """独立した回収系（systemd timer）が稼働しているか。無ければ許可を作らない。"""
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", "--quiet", _FLOW_REAPER_TIMER], check=False, timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _build_flow_manager(args: argparse.Namespace, config: dict, dry_run: bool) -> FlowManager:
+    flows_cfg = config.get("network", {}).get("authorized_flows", {})
+    firewall = FirewallController(dry_run=dry_run)
+    store = FlowStore(flows_cfg.get("state_path", DEFAULT_STATE_PATH))
+    return FlowManager(
+        store,
+        firewall,
+        default_ttl_sec=flows_cfg.get("default_ttl_sec", 3600),
+        max_ttl_sec=flows_cfg.get("max_ttl_sec", MAX_TTL_SEC),
+    )
+
+
+def _format_time(epoch: float) -> str:
+    import datetime
+
+    return datetime.datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
+def _cmd_allow_flow(args: argparse.Namespace) -> int:
+    if not _is_root():
+        print("root権限で実行してください（例: sudo loki-protection allow-flow ...）", file=sys.stderr)
+        return 1
+    config = load_config(args.config)
+    dry_run = getattr(args, "dry_run", False)
+    manager = _build_flow_manager(args, config, dry_run)
+
+    try:
+        if args.flow_command == "list":
+            flows = manager.list()
+            if not flows:
+                print("許可フローはありません")
+            import time as _time
+
+            now = _time.time()
+            for f in flows:
+                state = "有効" if f.is_active(now) else "期限切れ(回収待ち)"
+                print(f"{f.src} -> {f.port}/tcp  期限: {_format_time(f.expires_at)}  [{state}]  {f.comment}".rstrip())
+            return 0
+
+        if args.flow_command == "add":
+            if not dry_run and not _flow_reaper_timer_active():
+                print(
+                    "エラー: 期限切れ回収timerが稼働していないため、許可フローを作成しません"
+                    "（デーモンが止まっている間に期限が切れても、ポートが開いたままになるのを防ぐため）。\n"
+                    "先に登録してください: sudo loki-protection install-flow-reaper",
+                    file=sys.stderr,
+                )
+                return 1
+            ttl = parse_ttl(args.ttl) if args.ttl is not None else None
+            flow = manager.add(args.ip, args.port, ttl_sec=ttl, comment=args.comment)
+            print(f"許可フローを追加しました: {flow.src} -> {flow.port}/tcp（期限: {_format_time(flow.expires_at)}）")
+            denies = manager.shadowing_denies(flow.src)
+            if denies:
+                print(
+                    "注意: この送信元IPへの既存の遮断ルールが残っており、許可より先に評価されるため"
+                    "まだ通信できません（自動では削除しません）。\n  "
+                    + "\n  ".join(denies)
+                    + f"\n  正当な通信だと確認できたら解除: sudo loki-protection unblock {flow.src}"
+                )
+            return 0
+
+        if args.flow_command == "remove":
+            removed = manager.remove(args.ip, args.port)
+            if not removed:
+                print("該当する許可フローはありません")
+                return 1
+            print(f"許可フローを取り消しました: {removed[0].src} -> {removed[0].port}/tcp")
+            return 0
+
+        if args.flow_command == "reap":
+            result = manager.reap()
+            if result.changed or not result.ok:
+                _report_reap(config, result)
+            print(
+                f"期限切れ回収: 許可 {len(result.expired_removed)} 件・孤児ルール {len(result.orphans_removed)} 件を閉じました"
+            )
+            if not result.ok:
+                print(
+                    "エラー: 閉じられなかったルールがあります（"
+                    f"期限切れ {len(result.expired_failed)} 件・孤児 {len(result.orphans_failed)} 件"
+                    + (f"・状態ファイル: {result.state_error}" if result.state_error else "")
+                    + "）。sudo ufw status numbered で確認してください。",
+                    file=sys.stderr,
+                )
+                return 1
+            return 0
+    except FlowError as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def _report_reap(config: dict, result) -> None:
+    """回収の結果をログ・イベントに残す（失敗はCritical）。ログを書けなくても回収自体は成功扱い。"""
+    from .alerting import AlertManager
+    from .logging_utils import setup_event_logger
+
+    try:
+        logger = setup_event_logger(
+            config.get("log_path", "/var/log/loki-protection.log"),
+            group_readable_group=config.get("log_group_readable_group"),
+        )
+        alert = AlertManager(logger, notification_enabled=config.get("notification", {}).get("enabled", True))
+        FlowReaper.report(alert, result, set())
+    except Exception as exc:  # noqa: BLE001
+        print(f"警告: 回収結果をログに記録できませんでした: {exc}", file=sys.stderr)
+
+
+def _cmd_install_flow_reaper(args: argparse.Namespace) -> int:
+    if not _is_root():
+        print("root権限で実行してください（例: sudo loki-protection install-flow-reaper）", file=sys.stderr)
+        return 1
+    for name in _FLOW_REAPER_UNITS:
+        src = _PACKAGE_ROOT / "systemd" / name
+        if not src.exists():
+            print(f"systemdユニットファイルが見つかりません: {src}", file=sys.stderr)
+            return 1
+    for name in _FLOW_REAPER_UNITS:
+        (Path("/etc/systemd/system") / name).write_text(
+            (_PACKAGE_ROOT / "systemd" / name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    subprocess.run(["systemctl", "enable", "--now", _FLOW_REAPER_TIMER], check=False)
+    print(f"{_FLOW_REAPER_TIMER} を登録して起動しました（1分ごとに期限切れの許可を回収します）")
+    return 0
 
 
 def _print_config_change_note() -> None:

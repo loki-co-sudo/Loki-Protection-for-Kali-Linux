@@ -11,8 +11,10 @@ from typing import Any, Union
 import psutil
 
 from .alerting import AlertManager
+from .authorized_flows import DEFAULT_STATE_PATH, FlowStore
 from .conntrack_backend import ConntrackEventSource
 from .firewall import FirewallController, FirewallError
+from .net_utils import normalize_ip
 
 # NOTE: `X | Y` はモジュール読み込み時に評価されるため Python 3.10+ が必要になる。
 # requires-python = ">=3.9" を満たすため、実行時評価される型エイリアスは Union で書く。
@@ -27,6 +29,7 @@ class NetworkMonitor(threading.Thread):
         firewall: FirewallController,
         stop_event: threading.Event,
         logger: logging.Logger | None = None,
+        flow_store: FlowStore | None = None,
     ) -> None:
         super().__init__(name="NetworkMonitor", daemon=True)
         self._cfg = config.get("network", {})
@@ -49,6 +52,14 @@ class NetworkMonitor(threading.Thread):
         self._auto_block = self._cfg.get("auto_block", True)
         self._baseline_done = False
         self._psutil_warned = False
+
+        # 許可フロー: 設定がある（=load_configでデフォルトがマージされた本番経路）場合のみ有効。
+        # 設定キーが無いdictを直接渡すテスト等では無効のまま（実機の状態ファイルを読まない）。
+        flows_cfg = self._cfg.get("authorized_flows", {})
+        self._flows: FlowStore | None = flow_store
+        if self._flows is None and flows_cfg.get("enabled", False):
+            self._flows = FlowStore(flows_cfg.get("state_path", DEFAULT_STATE_PATH), logger=logger)
+        self._flow_last_log: dict[tuple[str, int], float] = {}
 
         egress_cfg = self._cfg.get("egress", {})
         self._egress_enabled = egress_cfg.get("enabled", True)
@@ -84,10 +95,14 @@ class NetworkMonitor(threading.Thread):
         return networks
 
     def _is_trusted(self, ip: str) -> bool:
-        if ip in self._protected_ips:
+        # IPv4射影IPv6(::ffff:a.b.c.d)はIPv4へ正規化してから判定する。しないと
+        # ipaddressのバージョン違い比較が常にFalseになり、127.0.0.0/8等の信頼済みの相手や
+        # SSHセッション元まで「未知のIP」として遮断される。
+        normalized = normalize_ip(ip)
+        if ip in self._protected_ips or normalized in self._protected_ips:
             return True
         try:
-            addr = ipaddress.ip_address(ip)
+            addr = ipaddress.ip_address(normalized)
         except ValueError:
             return False
         return any(addr in net for net in self._trusted_networks)
@@ -97,7 +112,7 @@ class NetworkMonitor(threading.Thread):
         if self._is_trusted(ip):
             return True
         try:
-            addr = ipaddress.ip_address(ip)
+            addr = ipaddress.ip_address(normalize_ip(ip))
         except ValueError:
             return False
         return any(addr in net for net in self._egress_whitelist_networks)
@@ -109,7 +124,7 @@ class NetworkMonitor(threading.Thread):
             for conn in psutil.net_connections(kind="inet"):
                 if conn.status == psutil.CONN_ESTABLISHED and conn.laddr and conn.raddr:
                     if conn.laddr.port == 22:
-                        self._protected_ips.add(conn.raddr.ip)
+                        self._protected_ips.add(normalize_ip(conn.raddr.ip))
         except (psutil.AccessDenied, PermissionError):
             pass
         if self._protected_ips and self._logger:
@@ -210,6 +225,8 @@ class NetworkMonitor(threading.Thread):
             expired = [ip for ip, t in table.items() if now - t >= self._block_cooldown]
             for ip in expired:
                 del table[ip]
+        for key in [k for k, t in self._flow_last_log.items() if now - t >= self._block_cooldown]:
+            del self._flow_last_log[key]
 
     def _on_new_listen_port(self, port: int, conns: list) -> None:
         proc_name = "unknown"
@@ -230,6 +247,14 @@ class NetworkMonitor(threading.Thread):
     def _on_inbound_connection(self, ip: str, remote_port: int, local_port: int, conns: list) -> None:
         if self._is_trusted(ip):
             return
+
+        # 明示的に許可された「送信元IP + ローカルポート」の通信は遮断しない。両方が一致した
+        # ときだけで、同じIPからの別ポートの通信などは、この下の従来の検知ポリシーで評価される。
+        if self._flows is not None:
+            flow = self._flows.match(ip, local_port)
+            if flow is not None:
+                self._record_authorized_flow(ip, remote_port, local_port, flow)
+                return
 
         now = time.monotonic()
         last = self._last_action_time.get(ip)
@@ -286,6 +311,29 @@ class NetworkMonitor(threading.Thread):
                 "auto_block_enabled": self._auto_block,
                 "recommended_action": recommended_action,
             },
+        )
+
+    def _record_authorized_flow(self, ip: str, remote_port: int, local_port: int, flow: Any) -> None:
+        # 通知は出さず（severity=info・notify=False）、監査用にクールダウンごとに1件だけ記録する
+        key = (normalize_ip(ip), local_port)
+        now = time.monotonic()
+        last = self._flow_last_log.get(key)
+        if last is not None and (now - last) < self._block_cooldown:
+            return
+        self._flow_last_log[key] = now
+        self._alert.alert(
+            event_type="authorized_flow_connection",
+            severity="info",
+            title="許可フローの接続を確認",
+            message=f"{key[0]} → ポート {local_port}/tcp は許可フロー（期限内）のため遮断しません",
+            details={
+                "remote_ip": key[0],
+                "remote_port": remote_port,
+                "local_port": local_port,
+                "flow_id": flow.id,
+                "expires_at": flow.expires_at,
+            },
+            notify=False,
         )
 
     def _on_outbound_connection(self, ip: str, remote_port: int, local_port: int, conns: list) -> None:

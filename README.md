@@ -11,6 +11,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 ### モジュールA: ネットワーク監視とアクティブ防御
 - 毎秒 `psutil` でリスニングポートを監視し、新規に開いたポートを検知（低重要度アラート）
 - Kali に対して外部から接続（Inbound / ESTABLISHED）してきた IP を検知し、`config.json` のホワイトリスト・信頼ネットワーク以外であれば **UFW で即座に自動遮断**（UFWの仕様で既存ルールが0件だと `insert 1` による最優先ルール挿入が失敗するため、その場合は自動的に末尾追加の deny ルールへフォールバックする）
+- **許可フロー（Authorized Flow）**: 「この送信元IPから、このTCPポートだけ」を**期限付き**で自動遮断の対象から外せます（`loki-protection allow-flow add <IP> <ポート> --ttl 1h`）。送信元IP全体を信頼する `whitelist_ips` とは別物で、一致しない通信（同じIPの別ポートなど）は従来どおり検知・遮断されます。詳細は「6.5 許可フロー」を参照
 - **出口（egress / outbound）監視**: 自ホストがリッスンしていないローカルポートから確立された ESTABLISHED 接続（＝自ホストから外部への発信）を検知し、宛先IPが `network.egress.whitelist_ips` / `trusted_networks` に含まれなければ **Critical アラート**を発報（リバースシェル・C2ビーコンの検知）。誤検知で自分の pentest 通信を止めないよう、既定では検知のみで自動遮断はしない（`network.egress.auto_block` で有効化可能）
   - **`network.egress.notify`（既定 `true`）**: 普段使いのデスクトップ運用では、ブラウザ等が新しい宛先IPへ接続するたびにCritical通知が頻発しアラート疲れの原因になる。`false` にすると検知・ログ記録・イベント連携出力（`event_export`）・`auto_block` は一切変えずに**デスクトップ通知だけ**を止められる（検知能力そのものは落とさない。ログは常時記録され続けるため事後確認は可能）
 - **ESTABLISHED接続の検出バックエンド（`network.backend`, 既定 `auto`）**: `conntrack` コマンドが利用可能な環境では `conntrack -E` のイベントストリームを自動的に購読し、psutilの毎秒ポーリングでは取りこぼす「接続してすぐ閉じる短命な接続」も検知できるようにする。`conntrack` が無い環境では自動的に従来の psutil ポーリングにフォールバックする（LISTENポートの検出は常にpsutilが担当）
@@ -107,6 +108,7 @@ sudo /usr/local/bin/loki-protection status
   sudo loki-protection unblock <遮断されたIP>
   ```
 
+- **一時的に特定のポートだけ通したい場合（例: 別の端末からKali上の簡易サーバへ動画を転送する）は、`whitelist_ips` に端末のIPを入れず、許可フローを使ってください。** UFWに手動で `allow` を足しても、自動遮断が先頭に挿入する送信元IP全体の `deny` が優先されるため通信できません（UFWは上から最初に一致したルールで決まります）。
 - 自動遮断そのものを無効化したい場合は `config.json` の `network.auto_block` を `false` にしてください（検知・通知・ログ記録は継続されます）。
 - **egress（出口）監視は既定で検知のみ**（`network.egress.auto_block: false`）です。Metasploit handler など、pentest 中の正当な外向き通信への接続先はあらかじめ `network.egress.whitelist_ips` に追加しておくとアラートが抑制されます。自動遮断を有効化する場合は誤検知の影響（自分の外向き通信が止まる可能性）を理解した上で `network.egress.auto_block: true` にしてください。
 - `--dry-run` オプションを使うと、UFWコマンドを実際には実行せずログにのみ記録する動作確認ができます。
@@ -255,6 +257,13 @@ Loki が検知したイベントを、ai-edr 等の外部ツールが取り込�
       "notify": true,                             // falseで検知・ログは維持したままデスクトップ通知だけ抑制（普段使いデスクトップ向け）
       "default_deny_egress": false                // opt-in。trueでegressのdefault-denyを適用（要UFW有効化、要whitelist）
     },
+    "authorized_flows": {                         // 許可フロー。`loki-protection allow-flow` で管理（状態はconfig.jsonに書かない）
+      "enabled": true,
+      "state_path": "/var/lib/loki-protection/authorized-flows.json",
+      "default_ttl_sec": 3600,                    // 既定1時間
+      "max_ttl_sec": 86400,                       // 上限24時間（これより大きい値を書いても86400に切り詰め）
+      "reap_interval_sec": 30                     // デーモン内の補助回収スレッドの間隔
+    },
     "default_deny_inbound": false               // opt-in。trueでinboundのdefault-denyを適用（要UFW有効化、要whitelist）
   },
   "integrity": {
@@ -299,10 +308,59 @@ sudo loki-protection whitelist list
 | `loki-protection block <IP>` | 指定IPを即座にUFWで遮断 |
 | `loki-protection unblock <IP>` | 指定IPの遮断を解除（inbound/egressどちらの自動遮断ルールも解除を試みる） |
 | `loki-protection whitelist add/remove/list <IP>` | ホワイトリスト管理 |
+| `loki-protection allow-flow add <IP> <ポート> [--ttl 1h] [--comment ..]` / `remove` / `list` / `reap` | 許可フロー（単一の送信元IP+単一のTCPポートを期限付きで許可）の管理（要root）。`add` は回収timerが稼働していないと拒否される |
+| `loki-protection install-flow-reaper` | 期限切れ回収のsystemd timerを登録（要root。`allow-flow add` の前提） |
 | `loki-protection test-notify` | デスクトップ通知の動作確認 |
 | `loki-protection install-service` / `uninstall-service` | systemdサービスの登録/解除（要root） |
 | `loki-protection restore-firewall` | default-deny inbound/egress適用中の異常終了からの手動復旧（要root） |
 | `loki-protection unlock-files` | immutable保護適用中の異常終了からの手動復旧（要root） |
+
+## 6.5 許可フロー（Authorized Flow）
+
+### なぜ必要か
+
+自動遮断は、未知のIPからのinbound接続を検知すると、そのIP**全体**への `deny` をUFWの先頭に挿入します。UFWは上から最初に一致したルールで判定するため、同じIPに対して `allow ... port 8765` を足しても、先頭の `deny from <IP>` が勝って通信できません（2026-10-02に、Windows端末からKaliの8765番へ動画を転送しようとして発生）。`whitelist_ips` に端末のIPを入れる方法は、そのIPからの**全ポートを無条件に信頼**してしまうため推奨しません。
+
+### 仕様
+
+- 許可の単位は「単一の送信元IP + 自ホスト側の単一TCPポート + 有効期限」です。CIDR・ポート範囲・全許可（`0.0.0.0` 等）は指定できません。
+- 有効期限は必須で、**既定1時間・上限24時間**です（設定で緩められません）。
+- 送信元IPと自ホスト側ポートの**両方が一致**したinbound接続だけが遮断の対象から外れます（`authorized_flow_connection` を重要度 `info` で記録、デスクトップ通知なし）。それ以外（同じIPの別ポート、別IPの同じポート、期限切れ）は従来の検知ポリシーで評価され、これまでどおり未知のIPとして遮断されます。許可フローを理由にした特別な遮断ルールや例外は増えません。
+- 許可はUFWの `allow in proto tcp from <IP> to any port <ポート>`（コメント `loki-protection:flow:<ID>`）と、状態ファイル（`network.authorized_flows.state_path`、root専用 0600）の両方で管理します。状態は `config.json` に書かないため、設定ファイルの整合性監視アラートや `protection_mode` とは衝突しません。
+- IPv4射影IPv6アドレス（`::ffff:a.b.c.d`）はIPv4に正規化して判定します（`trusted_networks` / `whitelist_ips` / SSHセッション保護にも同じ正規化が効くため、`::ffff:127.0.0.1` のような表記の信頼済みの相手が誤って遮断されなくなります）。
+
+### 使い方
+
+```bash
+# 初回だけ: 期限切れ回収timerを登録（これが無いと allow-flow add は拒否されます）
+sudo loki-protection install-flow-reaper
+
+sudo loki-protection allow-flow add 192.168.40.39 8765 --ttl 1h --comment "VOD転送"
+sudo loki-protection allow-flow list
+sudo loki-protection allow-flow remove 192.168.40.39 8765     # 使い終わったらすぐ閉じる
+```
+
+- 同じ送信元IPに対する既存の自動遮断ルール（`deny from <IP>`）が残っていると、許可より先に評価されるため通信できません。`add` は検出して警告しますが、**自動では削除しません**。正当な通信と確認できたら `sudo loki-protection unblock <IP>` で解除してください。
+- 同じ(IP, ポート)に再度 `add` すると、期限が延長されます。
+
+### 期限が切れたあとにポートが開き続けないための設計
+
+UFWのルールは再起動後も残るため、デーモンが止まっていても確実に閉じる仕組みが必要です。
+
+| 場面 | 対策 |
+|---|---|
+| 期限が切れた（デーモン稼働中） | 状態ファイルの期限で**信頼は即時に失効**します。UFWルールはデーモン内の補助スレッド（既定30秒間隔）が閉じます |
+| デーモン停止中・異常終了中・再起動後に期限が切れた | デーモンから**独立した** `loki-protection-flow-reaper.timer`（起動30秒後＋1分間隔）が `allow-flow reap` を実行して閉じます。`allow-flow add` はこのtimerが稼働していない場合は許可を作りません |
+| デーモンの起動時・停止時 | 起動時と停止時にも期限切れを回収します |
+| 状態ファイルが消えた・壊れた・他者が書き込める権限になった | 何も信頼しません（フェイルクローズ）。回収時は、状態に対応しない `loki-protection:flow:` タグ付きルールを**孤児として全て閉じ**、Criticalで通知します（状態ファイルは上書きしません） |
+| ルールを閉じられなかった | 状態を残して次の回収で再試行し、Criticalで通知します。その間も信頼は失効したままです |
+| `add` の途中で落ちた | 状態ファイル→UFWルールの順に作るため、「回収できないルールだけが残る」状態は作りません |
+
+制約と注意:
+- 状態ファイルの期限は壁時計（UTC）で判定します。rootが時計を戻せば延長できますが、その権限があれば他の防御も無効にできるため脅威モデル外です。
+- 回収は `ufw delete allow in proto tcp from <IP> to any port <ポート>` を実行します。同じ内容の**手動で作った**ルール（コメントなし・送信先がany）は同じ仕様のため一緒に閉じられます。タグの無い別仕様のルール（送信先IP指定など）は触りません。
+- `default_deny_inbound` / `default_deny_egress` を有効にしている場合は、停止時のUFWバックアップからの復元で、実行中に追加した許可ルールが巻き戻ることがあります（巻き戻る方向は閉じる側なので安全側ですが、状態ファイルとは一時的にずれます）。
+- Loki KillSwitchは `allow out` ルールと outgoing の既定ポリシーのみを、自分が記録した仕様で管理するため、`allow in` の許可フローとは重なりません。
 
 ## 7. 非機能要件
 
@@ -360,12 +418,15 @@ loki_protection/
   network_monitor.py   モジュールA: ポート監視・inbound/egress検知・自動遮断
   conntrack_backend.py モジュールA: conntrackイベント購読バックエンド（任意・自動フォールバック）
   default_deny.py       モジュールA: default-deny inbound/egress適用（opt-in・dry-run・自動原状復帰）
+  authorized_flows.py   モジュールA: 許可フロー（単一IP+単一ポートの期限付き許可・期限切れ回収）
+  net_utils.py          IPv4射影IPv6アドレスの正規化
   integrity_monitor.py モジュールB-1: ファイル整合性監視
   file_protection.py    モジュールB-1: immutable/restore予防オプション（opt-in）
   process_monitor.py   モジュールB-2: root権限プロセス監査
   sd_watchdog.py        systemd死活監視連携（sd_notify, クラッシュマーカー）
 config/config.example.json  設定ファイルのテンプレート
 systemd/loki-protection.service
+systemd/loki-protection-flow-reaper.service, .timer   許可フローの期限切れ回収（デーモンから独立）
 scripts/install.sh, uninstall.sh
 tests/                 単体テスト（pytest）
 ```
@@ -408,6 +469,19 @@ bind/reverseシェルを起動し、実OSのUFW・conntrack・chattr操作まで
 （ROADMAP T6-1が本来想定する「隔離環境での自動再現」）は、この開発環境にroot権限で
 稼働できる実機が無いため行えていません。CI等、より実機に近い環境が用意できた場合は、
 Docker/VM上での実プロセス（実際の`nc`リスナー等）を使った検証に拡張することを推奨します。
+
+### 許可フローのテスト
+
+`tests/test_authorized_flows.py`（入力検証・状態ファイル・UFWルールの開閉・期限切れ回収）と、
+`tests/test_network_monitor.py` の `NetworkMonitorAuthorizedFlowTest` /
+`NetworkMonitorIPv4MappedTrustTest`（2026-10-02の誤遮断の再現、同じIPの別ポート・別IPの同じポート・
+期限切れ・状態破損での遮断継続、IPv4射影表記の信頼判定）で固定しています。UFWは実機に触れない
+代役（`FakeFirewall`）で模しています。
+
+**制約（未検証）**: systemd timer/serviceの実機での動作、実UFWに対する `allow in proto tcp ... port` の
+追加・削除・`ufw status` の出力形式（テストは2026-10-02の実機出力から抜粋した行で解釈を確認）、
+および `ufw delete` がコメント違いの同一仕様ルールを削除することは、この開発環境のテストでは確認して
+いません。実機適用時に「6.5 許可フロー」の手順で確認してください。
 
 ### 誤検知（false positive）の回帰スイート（T6-2）
 
