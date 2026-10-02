@@ -1,3 +1,23 @@
+## 開発環境と稼働環境（最初に必ず読む）
+
+`~/projects/Loki-Protection-for-Kali-Linux`（稼働側の作業ツリー）は、現在 **editable install を通じて、実機の
+`loki-protection.service`（root）が直接読むコード**です。ここでブランチを切り替える・コミットする・`git pull` する
+だけで、次に起動するプロセスとデーモンの再起動（`Restart=always` によるクラッシュ復帰を含む）が、未承認のコードを
+読みます。また、rootで動くプロセスがホーム配下のコードを実行しているため、ここは一般ユーザー権限のプロセスから
+書き換えられうる点でも注意が必要です（詳細は `docs/DEPLOYMENT_SEPARATION.md`）。
+
+- **稼働側の作業ツリーでは作業しない**。`git switch` / `checkout` / `pull` / `commit` / `merge` / `rebase` を含む、
+  ファイルを変える git 操作もしない。ここは `live/pre-authorized-flow`（タグ `pre-authorized-flow` = 旧コード）に固定する。
+  触る前に `git -C ~/projects/Loki-Protection-for-Kali-Linux branch --show-current` が `live/pre-authorized-flow`
+  であることを確認し、違えば**何もせず**ひろへ報告する。
+- **開発は git worktree で行う**: `~/projects/.worktrees/lp-authorized-flow`（ブランチ `feature/authorized-flow`）。
+  worktree で `python3 -m pytest` を実行すると、カレントディレクトリが `sys.path` の先頭に入るため、稼働側ではなく
+  worktree のコードが読まれる。
+- **`master` は稼働側へ切り替えない**。`master` には許可フロー（実機未適用）が含まれる。実機への適用は
+  `docs/AUTHORIZED_FLOW_ROLLOUT.md` の段階ごとに、ひろの承認を得てから行う。
+- 以下の「コミット規約」の「`master` へ直接コミット・push」は、**稼働側の作業ツリーには適用しない**（そこでは何も
+  コミットしない）。許可フローの実装が適用承認を得るまでは、`feature/authorized-flow` で開発する。
+
 ## 開発ルール
 
 - **機能や挙動を変更したら、毎回 `README.md` も同じ変更で更新する**（コミット前に。日本語で）。README を「完了の定義」に含めること。
