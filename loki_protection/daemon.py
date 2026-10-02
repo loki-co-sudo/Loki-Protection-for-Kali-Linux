@@ -118,6 +118,11 @@ class LokiProtectionDaemon:
             )
             reaper.reap_once()
             self._threads.append(reaper)
+            # 新コードが実際に読み込まれたことを、実機適用時にログで判定できるようにする
+            self._logger.info(
+                f"許可フロー(Authorized Flow)を有効化しました (state_path={self._flow_manager._store.path}, "
+                f"補助回収間隔={flows_cfg.get('reap_interval_sec', 30)}秒)"
+            )
 
         if self._config.get("network", {}).get("enabled", True):
             self._threads.append(

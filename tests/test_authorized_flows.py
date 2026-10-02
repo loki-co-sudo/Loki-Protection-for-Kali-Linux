@@ -17,17 +17,24 @@ from unittest.mock import MagicMock
 from loki_protection.authorized_flows import (
     FLOW_RULE_TAG_PREFIX,
     MAX_TTL_SEC,
+    REAPER_ACCURACY_SEC,
+    REAPER_INTERVAL_SEC,
+    REAPER_MAX_EXPOSURE_SEC,
+    REAPER_STALE_SEC,
     AuthorizedFlow,
     FlowError,
     FlowManager,
     FlowReaper,
     FlowStateError,
     FlowStore,
+    check_reaper,
     find_deny_rules,
     flow_id,
     parse_flow_rules,
     parse_ttl,
+    read_heartbeat,
     resolve_ttl,
+    write_heartbeat,
     validate_port,
     validate_src,
 )
@@ -545,6 +552,21 @@ class ReaperReportTest(unittest.TestCase):
         self.assertIsNone(reaper.reap_once())  # 例外を外へ出さない
 
 
+def _unit_value(text, key):
+    for line in text.splitlines():
+        if line.startswith(key + "="):
+            return line.split("=", 1)[1].strip()
+    raise AssertionError(f"{key} not found")
+
+
+def _seconds(value):
+    units = {"s": 1, "sec": 1, "min": 60, "m": 60}
+    for suffix in ("min", "sec", "s", "m"):
+        if value.endswith(suffix):
+            return int(value[: -len(suffix)]) * units[suffix]
+    return int(value)
+
+
 class SystemdUnitsTest(unittest.TestCase):
     ROOT = Path(__file__).resolve().parent.parent / "systemd"
 
@@ -558,6 +580,139 @@ class SystemdUnitsTest(unittest.TestCase):
         self.assertIn("OnBootSec=", timer, "再起動後もUFWルールは残るため、起動時にも回収する")
         self.assertIn("OnUnitActiveSec=1min", timer)
         self.assertIn("WantedBy=timers.target", timer)
+
+    def test_code_constants_match_the_timer_unit(self):
+        """露出時間の見積り(REAPER_*)は、実際のtimerの値から導く。ユニットだけ変えて見積りが
+        古くなるのを防ぐ。"""
+        timer = (self.ROOT / "loki-protection-flow-reaper.timer").read_text(encoding="utf-8")
+        self.assertEqual(_seconds(_unit_value(timer, "OnUnitActiveSec")), REAPER_INTERVAL_SEC)
+        self.assertEqual(_seconds(_unit_value(timer, "AccuracySec")), REAPER_ACCURACY_SEC)
+
+    def test_documented_exposure_window_is_about_a_minute(self):
+        self.assertEqual(REAPER_MAX_EXPOSURE_SEC, REAPER_INTERVAL_SEC + REAPER_ACCURACY_SEC + 10)
+        self.assertLessEqual(REAPER_MAX_EXPOSURE_SEC, 90)
+        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn("最大でおよそ1分15秒", readme, "仕様として露出時間をREADMEに明記する")
+        self.assertIn("デーモン停止中", readme)
+
+    def test_in_daemon_reaper_is_faster_than_the_independent_timer(self):
+        from loki_protection.config import DEFAULT_CONFIG
+
+        self.assertLess(DEFAULT_CONFIG["network"]["authorized_flows"]["reap_interval_sec"], REAPER_INTERVAL_SEC)
+
+
+class ExposureWindowTest(Base):
+    """デーモン停止中（独立timerだけが動く）でも、期限切れ後にUFWルールが開いている時間は
+    REAPER_MAX_EXPOSURE_SEC 以内に収まる。timerの発火時刻を周期+精度の範囲で最悪にずらして模す。"""
+
+    def test_rule_is_closed_within_the_documented_window_for_any_phase(self):
+        for expiry_offset in (0, 1, 17, 30, 59, 60):  # timer周期に対する期限切れの位相
+            for jitter in (0, REAPER_ACCURACY_SEC):  # 発火が最大でずれる場合
+                with self.subTest(expiry_offset=expiry_offset, jitter=jitter):
+                    fw = FakeFirewall()
+                    clock = Clock(0.0)
+                    store = FlowStore(self.dir / f"s-{expiry_offset}-{jitter}.json", clock=clock)
+                    manager = FlowManager(store, fw, clock=clock)
+                    manager.add("192.168.40.39", 8765, ttl_sec=600)
+                    expires_at = 600.0
+                    # timerは 周期ごと(+最大jitter)に reap する。デーモンは停止中なので他に回収は無い
+                    first_tick = expiry_offset - REAPER_INTERVAL_SEC
+                    t = first_tick + (jitter if first_tick >= 0 else 0)
+                    closed_at = None
+                    for tick in range(0, 4):
+                        fire = expires_at + first_tick + tick * REAPER_INTERVAL_SEC + jitter
+                        clock.now = max(fire, 0.0)
+                        manager.reap(scan_orphans=False)
+                        if not fw.is_open("192.168.40.39", 8765):
+                            closed_at = clock.now
+                            break
+                    self.assertIsNotNone(closed_at, "最初の数周期で閉じられる")
+                    self.assertLessEqual(closed_at - expires_at, REAPER_MAX_EXPOSURE_SEC)
+
+
+class ReaperHealthTest(Base):
+    def _flow(self, ttl=3600):
+        return self.manager.add("192.168.40.39", 8765, ttl_sec=ttl)
+
+    def test_nothing_to_reap_is_never_a_problem(self):
+        self.assertTrue(check_reaper(self.store, self.clock.now + 10_000).ok)
+
+    def test_fresh_heartbeat_with_active_flow_is_healthy(self):
+        self._flow()
+        write_heartbeat(self.state_path, ok=True, now=self.clock.now + 30)
+        self.assertTrue(check_reaper(self.store, self.clock.now + 60).ok)
+
+    def test_new_flow_gets_a_grace_period_before_the_first_heartbeat(self):
+        self._flow()
+        self.assertTrue(check_reaper(self.store, self.clock.now + REAPER_STALE_SEC - 1).ok)
+
+    def test_missing_heartbeat_is_detected_after_the_grace_period(self):
+        self._flow()
+        health = check_reaper(self.store, self.clock.now + REAPER_STALE_SEC + 1)
+        self.assertFalse(health.ok)
+        self.assertIn("heartbeat", health.problems[0])
+
+    def test_stalled_timer_is_detected_while_flows_are_still_active(self):
+        """timerが止まったことを、期限が来る前（長いTTLの途中）に検知できる。"""
+        self._flow(ttl=86400)
+        write_heartbeat(self.state_path, ok=True, now=self.clock.now + 60)
+        self.assertTrue(check_reaper(self.store, self.clock.now + 120).ok)
+        health = check_reaper(self.store, self.clock.now + 60 + REAPER_STALE_SEC + 1)
+        self.assertFalse(health.ok)
+        self.assertFalse(self.store.load()[0].expires_at < self.clock.now, "まだ期限切れではない")
+
+    def test_failed_last_reap_is_reported_even_though_the_timer_is_alive(self):
+        self._flow()
+        write_heartbeat(self.state_path, ok=False, now=self.clock.now + 30)
+        health = check_reaper(self.store, self.clock.now + 60)
+        self.assertFalse(health.ok)
+        self.assertIn("閉じられなかった", health.problems[0])
+
+    def test_expired_flow_left_unreaped_is_reported_even_with_a_fresh_heartbeat(self):
+        self._flow(ttl=60)
+        now = self.clock.now + 60 + REAPER_STALE_SEC + 5
+        write_heartbeat(self.state_path, ok=True, now=now - 1)
+        health = check_reaper(self.store, now)
+        self.assertFalse(health.ok)
+        self.assertTrue(any("開いたまま" in p for p in health.problems))
+
+    def test_heartbeat_file_is_private_atomic_and_tolerates_garbage(self):
+        write_heartbeat(self.state_path, ok=True, now=123.0)
+        hb = Path(str(self.state_path) + ".reaper-heartbeat")
+        self.assertEqual(stat.S_IMODE(os.stat(hb).st_mode), 0o600)
+        self.assertEqual(read_heartbeat(self.state_path), {"last_run": 123.0, "ok": True})
+        hb.write_text("{garbage", encoding="utf-8")
+        self.assertIsNone(read_heartbeat(self.state_path))
+        self.assertEqual([p.name for p in hb.parent.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_daemon_thread_alerts_once_when_the_independent_timer_stalls_and_again_after_recovery(self):
+        real = FlowStore(self.state_path)
+        manager = FlowManager(real, self.fw)  # 実時刻
+        manager.add("192.168.40.39", 8765, ttl_sec=3600)
+        # 作成時刻を過去にずらし、heartbeatが一度も来ていない状態を作る
+        data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        data["flows"][0]["created_at"] -= REAPER_STALE_SEC + 60
+        self.state_path.write_text(json.dumps(data), encoding="utf-8")
+        os.chmod(self.state_path, 0o600)
+        alert = MagicMock()
+        reaper = FlowReaper(FlowManager(FlowStore(self.state_path), self.fw), alert, threading.Event(), interval_sec=5)
+        reaper.reap_once()
+        reaper.reap_once()
+        stalled = [c for c in alert.alert.call_args_list if c.kwargs["event_type"] == "authorized_flow_reaper_stalled"]
+        self.assertEqual(len(stalled), 1, "同じ状態で繰り返し通知しない")
+        self.assertEqual(stalled[0].kwargs["severity"], "critical")
+        self.assertIn("systemctl start loki-protection-flow-reaper.timer", stalled[0].kwargs["message"])
+
+        write_heartbeat(self.state_path, ok=True)  # timer復旧
+        reaper.reap_once()
+        events = [c.kwargs["event_type"] for c in alert.alert.call_args_list]
+        self.assertIn("authorized_flow_reaper_recovered", events)
+
+    def test_daemon_thread_is_quiet_when_there_is_nothing_to_reap(self):
+        alert = MagicMock()
+        reaper = FlowReaper(FlowManager(FlowStore(self.state_path), self.fw), alert, threading.Event(), interval_sec=5)
+        reaper.reap_once()
+        self.assertEqual(alert.alert.call_count, 0)
 
 
 if __name__ == "__main__":

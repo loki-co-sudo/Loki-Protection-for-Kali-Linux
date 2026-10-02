@@ -194,6 +194,17 @@ class DaemonAuthorizedFlowTest(unittest.TestCase):
             daemon.stop()
             self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["flows"], [])
 
+    def test_start_logs_that_authorized_flows_are_enabled(self):
+        with TemporaryDirectory() as tmp:
+            daemon, state = self._daemon(tmp)
+            # ロガーはプロセス全体で共有される（先に動いたテストの出力先が残る）ため、
+            # ファイルではなくロガー呼び出しを直接確認する
+            daemon._logger = MagicMock()
+            daemon.start(foreground=False)
+            daemon.stop()
+            messages = [c.args[0] for c in daemon._logger.info.call_args_list]
+            self.assertTrue(any("許可フロー(Authorized Flow)を有効化しました" in m and str(state) in m for m in messages))
+
     def test_disabled_by_config_creates_no_reaper(self):
         with TemporaryDirectory() as tmp:
             cfg = _make_config(tmp)

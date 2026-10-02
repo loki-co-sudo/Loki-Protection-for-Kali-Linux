@@ -17,7 +17,9 @@ from .authorized_flows import (
     FlowManager,
     FlowReaper,
     FlowStore,
+    check_reaper,
     parse_ttl,
+    write_heartbeat,
 )
 from .config import DEFAULT_CONFIG_PATH, init_default_config, load_config, save_config
 from .daemon import LokiProtectionDaemon
@@ -75,6 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_flow_rm.add_argument("port")
     p_flow_rm.add_argument("--dry-run", action="store_true")
     flow_sub.add_parser("list", help="許可フローの一覧")
+    flow_sub.add_parser(
+        "status",
+        help="期限切れ回収timerの死活を確認する（問題があれば終了コード1。運用手順の成功判定に使う）",
+    )
     p_flow_reap = flow_sub.add_parser(
         "reap", help="期限切れの許可とタグ付き孤児ルールを閉じる（systemd timerから定期実行される）"
     )
@@ -301,7 +307,29 @@ def _cmd_allow_flow(args: argparse.Namespace) -> int:
             for f in flows:
                 state = "有効" if f.is_active(now) else "期限切れ(回収待ち)"
                 print(f"{f.src} -> {f.port}/tcp  期限: {_format_time(f.expires_at)}  [{state}]  {f.comment}".rstrip())
+            health = check_reaper(manager._store, now)
+            for problem in health.problems:
+                print(f"警告: {problem}", file=sys.stderr)
             return 0
+
+        if args.flow_command == "status":
+            import time as _time
+
+            now = _time.time()
+            timer_active = _flow_reaper_timer_active()
+            health = check_reaper(manager._store, now)
+            print(f"回収timer({_FLOW_REAPER_TIMER}): {'稼働中' if timer_active else '停止中'}")
+            if health.last_run is None:
+                print("最終実行(heartbeat): まだありません")
+            else:
+                print(f"最終実行(heartbeat): {_format_time(health.last_run)}（{int(now - health.last_run)}秒前）")
+            print(f"状態ファイル内の許可: {health.pending}件")
+            problems = list(health.problems)
+            if not timer_active:
+                problems.append("回収timerが稼働していません（復旧: sudo systemctl start " + _FLOW_REAPER_TIMER + "）")
+            for problem in problems:
+                print(f"問題: {problem}", file=sys.stderr)
+            return 1 if problems else 0
 
         if args.flow_command == "add":
             if not dry_run and not _flow_reaper_timer_active():
@@ -335,6 +363,12 @@ def _cmd_allow_flow(args: argparse.Namespace) -> int:
 
         if args.flow_command == "reap":
             result = manager.reap()
+            if not dry_run:
+                # timerが回っている証拠。回収の成否に関わらず残す（失敗は ok=False で区別する）
+                try:
+                    write_heartbeat(manager._store.path, result.ok)
+                except OSError as exc:
+                    print(f"警告: heartbeatを書き込めませんでした: {exc}", file=sys.stderr)
             if result.changed or not result.ok:
                 _report_reap(config, result)
             print(

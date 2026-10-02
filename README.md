@@ -309,6 +309,7 @@ sudo loki-protection whitelist list
 | `loki-protection unblock <IP>` | 指定IPの遮断を解除（inbound/egressどちらの自動遮断ルールも解除を試みる） |
 | `loki-protection whitelist add/remove/list <IP>` | ホワイトリスト管理 |
 | `loki-protection allow-flow add <IP> <ポート> [--ttl 1h] [--comment ..]` / `remove` / `list` / `reap` | 許可フロー（単一の送信元IP+単一のTCPポートを期限付きで許可）の管理（要root）。`add` は回収timerが稼働していないと拒否される |
+| `loki-protection allow-flow status` | 回収timerの死活を確認（稼働・最終実行・許可数。問題があれば終了コード1） |
 | `loki-protection install-flow-reaper` | 期限切れ回収のsystemd timerを登録（要root。`allow-flow add` の前提） |
 | `loki-protection test-notify` | デスクトップ通知の動作確認 |
 | `loki-protection install-service` / `uninstall-service` | systemdサービスの登録/解除（要root） |
@@ -350,11 +351,48 @@ UFWのルールは再起動後も残るため、デーモンが止まってい�
 | 場面 | 対策 |
 |---|---|
 | 期限が切れた（デーモン稼働中） | 状態ファイルの期限で**信頼は即時に失効**します。UFWルールはデーモン内の補助スレッド（既定30秒間隔）が閉じます |
-| デーモン停止中・異常終了中・再起動後に期限が切れた | デーモンから**独立した** `loki-protection-flow-reaper.timer`（起動30秒後＋1分間隔）が `allow-flow reap` を実行して閉じます。`allow-flow add` はこのtimerが稼働していない場合は許可を作りません |
+| デーモン停止中・異常終了中・再起動後に期限が切れた | デーモンから**独立した** `loki-protection-flow-reaper.timer`（起動30秒後＋1分間隔）が `allow-flow reap` を実行して閉じます。**TTLちょうどに閉じる保証ではなく、デーモン停止中は期限切れ後も最大でおよそ1分15秒（timer周期60秒＋精度5秒＋実行10秒）UFWの許可ルールが開いたまま残りえます**（下の「回収の遅れと露出時間」）。`allow-flow add` はこのtimerが稼働していない場合は許可を作りません |
 | デーモンの起動時・停止時 | 起動時と停止時にも期限切れを回収します |
 | 状態ファイルが消えた・壊れた・他者が書き込める権限になった | 何も信頼しません（フェイルクローズ）。回収時は、状態に対応しない `loki-protection:flow:` タグ付きルールを**孤児として全て閉じ**、Criticalで通知します（状態ファイルは上書きしません） |
 | ルールを閉じられなかった | 状態を残して次の回収で再試行し、Criticalで通知します。その間も信頼は失効したままです。`ufw delete` は一致するルールが無くても成功（終了コード0）を返すため、**削除のたびに `ufw status numbered` を読み直し、ルールが実際に消えたことを確認**してから成功とします（残っていれば失敗扱い） |
 | `add` の途中で落ちた | 状態ファイル→UFWルールの順に作るため、「回収できないルールだけが残る」状態は作りません |
+
+#### 回収の遅れと露出時間（仕様）
+
+- **デーモンが動いている間**: 期限が切れた瞬間に、状態ファイル上の期限判定で信頼は失効します（`authorized_flow_connection` は記録されず、通常の検知ポリシーに戻る）。UFWルールはデーモン内の補助スレッドが `reap_interval_sec`（既定30秒）以内に閉じます。
+- **デーモンが停止している間**: 監視そのものが止まっているため、UFWの許可ルールだけが残ります。独立timerが次に回るまで、**TTL経過後も最大でおよそ1分15秒**（周期60秒＋`AccuracySec` 5秒＋1回の実行10秒）許可ルールが開いたままになりえます。この値は `systemd/loki-protection-flow-reaper.timer` の値から導いており（`tests/test_authorized_flows.py` が突き合わせ、最悪位相のシミュレーションでも検証）、timerの周期を変えたら見積りも更新が必要です。
+- 露出を小さくしたい場合は、TTLを必要最小限にし、使い終わったら `allow-flow remove` で即時に閉じてください。
+
+#### 回収timer（reaper）自体が止まった場合の検知と復旧
+
+独立timerが止まると、デーモンも止まっている間は誰も許可を閉じません。次の3つで検知・復旧します。
+- **作成時の拒否**: `allow-flow add` は、timerが稼働していなければ許可を作りません。
+- **heartbeat**: timerが回るたびに `<state_path>.reaper-heartbeat` に最終実行時刻を書きます。許可がある間にこれが3分（周期の3倍）更新されない、直近の回収で閉じられないルールがあった、または期限切れが3分以上残っている場合は、**デーモンが `authorized_flow_reaper_stalled`（Critical）で通知**します（回復時は `authorized_flow_reaper_recovered`）。許可が1件も無ければ何も通知しません。期限が来る前（TTLの途中）でも検知できます。
+- **手動確認**: `sudo loki-protection allow-flow status` が、timerの稼働・最終実行・状態ファイル内の許可数を表示し、問題があれば終了コード1を返します（`allow-flow list` も警告を表示）。
+- **復旧**: `sudo systemctl start loki-protection-flow-reaper.timer` → `sudo loki-protection allow-flow reap`（その場で回収） → `journalctl -u loki-protection-flow-reaper.service` で失敗原因を確認。それでも閉じられない場合は `sudo ufw status numbered` でタグ `loki-protection:flow:` のルールを確認し、`allow-flow remove <IP> <ポート>` で閉じます。
+- **検知できないケース**: デーモンとtimerの**両方**が止まっている間は、通知する主体がいません（再起動時にデーモンが起動時回収を行うまで、または `allow-flow status` / `reap` を手で実行するまで解消されません）。TTLが最長24時間であることが上限です。`systemctl list-timers` で timer の稼働を定期的に確認してください。
+
+#### ロールバック（状態ディレクトリは削除しない）
+
+`/var/lib/loki-protection` ディレクトリ全体は削除しません（他の用途のファイルが入る可能性があるため）。この機能が作るファイルを名前で指定して退避・削除します。
+
+```bash
+# 1. 現状を記録し、許可を1件ずつ閉じる（UFWの許可ルールも削除される）
+sudo loki-protection allow-flow list
+sudo loki-protection allow-flow remove <IP> <ポート>
+sudo ufw status numbered | grep 'loki-protection:flow:'      # 何も出なければOK
+
+# 2. 回収timerを止めて、ユニットファイルを削除
+sudo systemctl disable --now loki-protection-flow-reaper.timer
+sudo rm /etc/systemd/system/loki-protection-flow-reaper.service /etc/systemd/system/loki-protection-flow-reaper.timer
+sudo systemctl daemon-reload
+
+# 3. 状態ファイルは削除せず退避し、ロックとheartbeatだけ名前を指定して削除（ディレクトリは残す）
+sudo mv /var/lib/loki-protection/authorized-flows.json /var/lib/loki-protection/authorized-flows.json.rollback-$(date +%Y%m%d%H%M%S)
+sudo rm -f /var/lib/loki-protection/authorized-flows.json.lock /var/lib/loki-protection/authorized-flows.json.reaper-heartbeat
+```
+
+コードを旧版へ戻す手順と、実機適用の段階ごとの成功判定・復旧方法は `docs/AUTHORIZED_FLOW_ROLLOUT.md`、開発環境と稼働環境の分離は `docs/DEPLOYMENT_SEPARATION.md` を参照してください。
 
 制約と注意:
 - 状態ファイルの期限は壁時計（UTC）で判定します。rootが時計を戻せば延長できますが、その権限があれば他の防御も無効にできるため脅威モデル外です。

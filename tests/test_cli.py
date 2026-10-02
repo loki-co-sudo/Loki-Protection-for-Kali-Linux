@@ -190,6 +190,62 @@ class AllowFlowCommandTest(unittest.TestCase):
         self.assertEqual(self._run("reap"), 1)
         self.assertIn(("192.168.40.39", 8765), _FakeUfw.rules)
 
+    # ---- 回収timerの死活(heartbeat / status) ----
+
+    def _heartbeat(self):
+        path = Path(str(self.state) + ".reaper-heartbeat")
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def test_reap_records_a_heartbeat_each_run(self):
+        self.assertIsNone(self._heartbeat())
+        self.assertEqual(self._run("reap"), 0)
+        beat = self._heartbeat()
+        self.assertTrue(beat["ok"])
+        import time
+
+        self.assertLess(abs(beat["last_run"] - time.time()), 30)
+
+    def test_reap_heartbeat_marks_a_failed_run_but_still_proves_the_timer_ran(self):
+        self._run("add", "192.168.40.39", "8765")
+        data = json.loads(self.state.read_text(encoding="utf-8"))
+        data["flows"][0]["expires_at"] = 1.0
+        self.state.write_text(json.dumps(data), encoding="utf-8")
+        os.chmod(self.state, 0o600)
+        _FakeUfw.fail_delete = True
+        self.assertEqual(self._run("reap"), 1)
+        self.assertFalse(self._heartbeat()["ok"])
+
+    def test_dry_run_reap_does_not_write_a_heartbeat(self):
+        self.assertEqual(self._run("reap", "--dry-run"), 0)
+        self.assertIsNone(self._heartbeat())
+
+    def test_status_is_healthy_when_the_timer_runs_and_nothing_is_stuck(self):
+        self._run("add", "192.168.40.39", "8765")
+        self._run("reap")  # heartbeat
+        self.assertEqual(self._run("status"), 0)
+
+    def test_status_fails_when_the_timer_is_not_running(self):
+        with mock.patch.object(cli, "_flow_reaper_timer_active", return_value=False):
+            self.assertEqual(self._run("status"), 1)
+
+    def test_status_fails_when_the_heartbeat_is_stale_while_flows_exist(self):
+        self._run("add", "192.168.40.39", "8765")
+        data = json.loads(self.state.read_text(encoding="utf-8"))
+        data["flows"][0]["created_at"] -= 3600  # 1時間前に作られ、heartbeatは一度も無い
+        self.state.write_text(json.dumps(data), encoding="utf-8")
+        os.chmod(self.state, 0o600)
+        self.assertEqual(self._run("status"), 1)
+
+    def test_list_warns_on_stderr_when_the_reaper_looks_stalled(self):
+        self._run("add", "192.168.40.39", "8765")
+        data = json.loads(self.state.read_text(encoding="utf-8"))
+        data["flows"][0]["created_at"] -= 3600
+        self.state.write_text(json.dumps(data), encoding="utf-8")
+        os.chmod(self.state, 0o600)
+        with mock.patch("sys.stderr") as err:
+            self.assertEqual(self._run("list"), 0)
+        self.assertIn("heartbeat", "".join(c.args[0] for c in err.write.call_args_list))
+
     def test_existing_whitelist_and_block_commands_still_parse(self):
         parser = cli.build_parser()
         self.assertEqual(parser.parse_args(["whitelist", "add", "1.2.3.4"]).wl_command, "add")

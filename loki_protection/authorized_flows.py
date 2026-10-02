@@ -44,6 +44,17 @@ MAX_TTL_SEC = 86400
 FLOW_RULE_TAG_PREFIX = "loki-protection:flow:"
 STATE_VERSION = 1
 
+# 独立した回収timer（systemd/loki-protection-flow-reaper.timer）の周期。ユニットの
+# OnUnitActiveSec / AccuracySec と一致させる（tests/test_authorized_flows.py が突き合わせる）。
+REAPER_INTERVAL_SEC = 60
+REAPER_ACCURACY_SEC = 5
+# デーモン停止中に期限が切れた場合、UFWの許可ルールが残りうる最大の目安（秒）。
+# = 周期 + 精度のずれ + 1回の実行時間の余裕（ufwの呼び出しは1回10秒でタイムアウト）。
+REAPER_MAX_EXPOSURE_SEC = REAPER_INTERVAL_SEC + REAPER_ACCURACY_SEC + 10
+# heartbeat がこの秒数更新されない（=timerが回っていない）ときに停止とみなす。周期の3倍。
+REAPER_STALE_SEC = 3 * REAPER_INTERVAL_SEC
+HEARTBEAT_SUFFIX = ".reaper-heartbeat"
+
 _TTL_RE = re.compile(r"^(\d+)([smhd]?)$")
 _TTL_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
@@ -284,6 +295,80 @@ class FlowStore:
             self._logger.warning(message)
 
 
+# -- 独立回収timer（reaper）の死活 -----------------------------------------------------
+
+
+def heartbeat_path(state_path: str | os.PathLike[str]) -> Path:
+    return Path(str(state_path) + HEARTBEAT_SUFFIX)
+
+
+def write_heartbeat(state_path: str | os.PathLike[str], ok: bool, now: float | None = None) -> None:
+    """reaperが1回回るたびに最終実行時刻を残す。回収の成否に関わらず書く（timerが生きている証拠）。"""
+    path = heartbeat_path(state_path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".heartbeat-", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"last_run": time.time() if now is None else now, "ok": bool(ok)}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def read_heartbeat(state_path: str | os.PathLike[str]) -> dict[str, Any] | None:
+    try:
+        data = json.loads(heartbeat_path(state_path).read_text(encoding="utf-8"))
+        float(data["last_run"])
+        return data
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+@dataclass
+class ReaperHealth:
+    problems: list[str] = field(default_factory=list)
+    pending: int = 0  # 状態にある許可の件数（期限切れで回収待ちのものを含む）
+    last_run: float | None = None
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def check_reaper(store: FlowStore, now: float, stale_after_sec: float = REAPER_STALE_SEC) -> ReaperHealth:
+    """独立回収timerが回っているかを、heartbeat と「回収されずに残った期限切れ」で判定する。
+
+    回収する許可が無ければ（pending=0）何も問題としない。許可がある間にheartbeatが途絶えれば、
+    期限が来る前でも停止を検知できる。期限切れが一定時間残っていれば、回収自体が失敗している。
+    """
+    flows = store.load()
+    health = ReaperHealth(pending=len(flows))
+    beat = read_heartbeat(store.path)
+    if beat is not None:
+        health.last_run = float(beat["last_run"])
+    if not flows:
+        return health
+    # heartbeatがまだ無い（add直後でtimerの初回実行待ち）場合は、最も古い許可の作成時刻から数える
+    baseline = max(health.last_run or 0.0, min(f.created_at for f in flows))
+    if now - baseline > stale_after_sec:
+        health.problems.append(
+            f"回収timerのheartbeatが{int(now - baseline)}秒更新されていません（timer停止・サービス失敗の疑い）"
+        )
+    elif beat is not None and beat.get("ok") is False:
+        health.problems.append("直近の回収で、閉じられなかったルールがありました")
+    lingering = [f for f in flows if now - f.expires_at > stale_after_sec]
+    if lingering:
+        health.problems.append(
+            f"期限が切れて{int(stale_after_sec)}秒以上たつ許可が{len(lingering)}件残っています（UFWルールが開いたままの疑い）"
+        )
+    return health
+
+
 # -- UFW状態の解釈 -----------------------------------------------------------
 
 _FLOW_RULE_RE = re.compile(
@@ -493,6 +578,7 @@ class FlowReaper(threading.Thread):
         self._logger = logger
         self._last_orphan_scan = float("-inf")
         self._reported_failures: set[str] = set()
+        self._reaper_unhealthy = False
 
     def run(self) -> None:
         while not self._stop_event.is_set():
@@ -511,7 +597,41 @@ class FlowReaper(threading.Thread):
         if scan:
             self._last_orphan_scan = now_mono
         self.report(self._alert, result, self._reported_failures)
+        self._check_independent_reaper()
         return result
+
+    def _check_independent_reaper(self) -> None:
+        """デーモンが生きている間は、独立回収timer（最後の砦）が止まっていないかも見張る。"""
+        try:
+            health = check_reaper(self._manager._store, time.time())
+        except Exception as exc:  # noqa: BLE001
+            if self._logger:
+                self._logger.warning(f"回収timerの死活確認に失敗しました: {exc}")
+            return
+        if not health.ok and not self._reaper_unhealthy:
+            self._reaper_unhealthy = True
+            self._alert.alert(
+                event_type="authorized_flow_reaper_stalled",
+                severity="critical",
+                title="🚨 許可フローの回収timerが停止している疑いがあります",
+                message=(
+                    " / ".join(health.problems)
+                    + "。デーモン停止中に期限が切れた許可が残るおそれがあります。"
+                    "確認: systemctl status loki-protection-flow-reaper.timer / "
+                    "sudo loki-protection allow-flow status ／ 復旧: "
+                    "sudo systemctl start loki-protection-flow-reaper.timer"
+                ),
+                details={"problems": health.problems, "pending": health.pending},
+            )
+        elif health.ok and self._reaper_unhealthy:
+            self._reaper_unhealthy = False
+            self._alert.alert(
+                event_type="authorized_flow_reaper_recovered",
+                severity="info",
+                title="許可フローの回収timerが回復しました",
+                message="heartbeatが更新されています",
+                notify=False,
+            )
 
     @staticmethod
     def report(alert: Any, result: ReapResult, reported_failures: set[str]) -> None:
