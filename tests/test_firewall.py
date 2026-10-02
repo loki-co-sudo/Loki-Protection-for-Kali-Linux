@@ -291,6 +291,14 @@ class FirewallFlowRuleTest(unittest.TestCase):
             self.assertIsNone(fw.list_rules())
             run.assert_not_called()
 
+    def test_list_rules_asks_for_the_numbered_format(self):
+        # 通常の `ufw status` は incoming の IN を省略するため、パーサが前提にする numbered を使う
+        with patch("loki_protection.firewall.os.geteuid", return_value=0):
+            with patch("loki_protection.firewall.subprocess.run") as run:
+                run.return_value = MagicMock(returncode=0, stdout="")
+                self._fw().list_rules()
+                self.assertEqual(run.call_args[0][0], ["/usr/sbin/ufw", "status", "numbered"])
+
     def test_list_rules_returns_status_lines_or_none_on_failure(self):
         fw = self._fw()
         with patch("loki_protection.firewall.os.geteuid", return_value=0):

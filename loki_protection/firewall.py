@@ -103,7 +103,11 @@ class FirewallController:
         """
         if self._ufw_path is None or self._dry_run:
             return None
-        cmd = [self._ufw_path, "status"]
+        # `numbered` が必須: 通常の `ufw status` は incoming ルールの方向(IN)を省略して
+        # `ALLOW` とだけ表示する（ufw/backend_iptables.py の get_status。numbered/verbose の
+        # ときだけ `ALLOW IN`）。許可フローの孤児回収・遮断ルール警告のパーサは numbered 形式
+        # （実機の出力で確認済み）を前提にしている。
+        cmd = [self._ufw_path, "status", "numbered"]
         if os.geteuid() != 0:
             cmd = ["sudo", *cmd]
         try:

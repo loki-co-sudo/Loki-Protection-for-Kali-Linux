@@ -364,6 +364,8 @@ def _report_reap(config: dict, result) -> None:
     try:
         logger = setup_event_logger(
             config.get("log_path", "/var/log/loki-protection.log"),
+            # デーモンと同じ設定を渡す（chattr +a 済みのログへ別プロセスが書く際に整合させる）
+            append_only=config.get("log_append_only", False),
             group_readable_group=config.get("log_group_readable_group"),
         )
         alert = AlertManager(logger, notification_enabled=config.get("notification", {}).get("enabled", True))

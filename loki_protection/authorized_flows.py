@@ -287,11 +287,11 @@ class FlowStore:
 # -- UFW状態の解釈 -----------------------------------------------------------
 
 _FLOW_RULE_RE = re.compile(
-    r"^\s*(?:\[\s*\d+\]\s*)?(\d+)/tcp(?:\s+\(v6\))?\s+ALLOW IN\s+(\S+)\s+#\s*"
+    r"^\s*(?:\[\s*\d+\]\s*)?(\d+)/tcp(?:\s+\(v6\))?\s+ALLOW(?:\s+IN)?\s+(\S+)\s+#\s*"
     + re.escape(FLOW_RULE_TAG_PREFIX)
     + r"([0-9a-f]+)\s*$"
 )
-_DENY_RE = re.compile(r"^\s*(?:\[\s*\d+\]\s*)?.*?\s+DENY IN\s+(\S+)(?:\s+#.*)?\s*$")
+_DENY_RE = re.compile(r"^\s*(?:\[\s*\d+\]\s*)?.*?\s+DENY(?:\s+IN)?\s+(\S+)(?:\s+#.*)?\s*$")
 
 
 @dataclass(frozen=True)
@@ -384,6 +384,25 @@ class FlowManager:
             raise FlowError("UFWルールを追加できませんでした（ログを確認してください）")
         return flow
 
+    def _close(self, src: str, port: int) -> bool:
+        """許可ルールを閉じ、**実際に消えたことを再読み込みで確認**してから成功とする。
+
+        `ufw delete` は一致するルールが無くても「Could not delete non-existent rule」と表示して
+        終了コード0で終わるため、戻り値だけでは「閉じた」と「何も消えていない」を区別できない
+        （仕様違いで消えなかった場合に、状態だけ消して開いたままにする事故を防ぐ）。
+        `ufw status numbered` を取得できない場合は、確認できないだけで失敗とはしない
+        （孤児回収が次回以降に拾う）。
+        """
+        try:
+            if not self._fw.delete_flow(src, port):
+                return False
+        except FirewallError:
+            return False
+        lines = self._fw.list_rules()
+        if lines is None:
+            return True
+        return not any(r.src == src and r.port == port for r in parse_flow_rules(lines))
+
     def _drop_entry(self, flow_id_: str) -> None:
         """ルール作成に失敗したときの巻き戻し。既存の許可を延長しようとして失敗した場合も、
         エントリごと消す（残ったUFWルールがあれば次の回収で孤児として閉じられる＝安全側）。"""
@@ -397,10 +416,7 @@ class FlowManager:
         targets = [f for f in self._store.read() if f.src == norm_src and f.port == norm_port]
         if not targets:
             return []
-        try:
-            closed = self._fw.delete_flow(norm_src, norm_port)
-        except FirewallError:
-            closed = False
+        closed = self._close(norm_src, norm_port)
         ids = {f.id for f in targets}
         if not closed:
             now = self._clock()
@@ -438,11 +454,7 @@ class FlowManager:
 
         removed_ids: set[str] = set()
         for flow in (f for f in entries if not f.is_active(now)):
-            try:
-                closed = self._fw.delete_flow(flow.src, flow.port)
-            except FirewallError:
-                closed = False
-            if closed:
+            if self._close(flow.src, flow.port):
                 result.expired_removed.append(flow)
                 removed_ids.add(flow.id)
             else:
@@ -455,10 +467,7 @@ class FlowManager:
             for rule in parse_flow_rules(lines or []):
                 if rule.flow_id in active_ids:
                     continue
-                try:
-                    closed = self._fw.delete_flow(rule.src, rule.port)
-                except FirewallError:
-                    closed = False
+                closed = self._close(rule.src, rule.port)
                 (result.orphans_removed if closed else result.orphans_failed).append(rule)
         return result
 

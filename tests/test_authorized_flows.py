@@ -47,6 +47,22 @@ REAL_UFW_LINES = [
 ]
 
 
+def ufw_line(to, action, frm, comment="", number=None, plain=False):
+    """ufw 自身の `ufw status` の行組み立てを再現する。
+
+    ufw/backend_iptables.py の get_status より:
+        tmp_str += "[%2d] " % (count)                       # numbered のときだけ
+        dir_str = r.direction.upper()                       # "IN"
+        if r.direction == "in" and not forward and not verbose and not show_count:
+            dir_str = ""                                    # 通常の `ufw status` では IN を省略する
+        tmp_str += "%-26s %-12s%-26s%s%s\n" % (dst, " ".join([action, dir_str]), src, attrib, comment)
+    """
+    dir_str = "" if plain else "IN"
+    prefix = "" if (plain or number is None) else "[%2d] " % number
+    comment_str = f" # {comment}" if comment else ""
+    return (prefix + "%-26s %-12s%-26s%s%s" % (to, " ".join([action, dir_str]), frm, "", comment_str)).rstrip("\n")
+
+
 class FakeFirewall:
     """許可フロー用ルールを保持するUFWの代役。失敗も注入できる。"""
 
@@ -55,6 +71,7 @@ class FakeFirewall:
         self.extra_lines: list[str] = []
         self.fail_allow = False
         self.fail_delete = False
+        self.lies_about_delete = False  # delete は成功(rc=0)を返すが、ルールは消えない
         self.status_available = True
         self.calls: list[tuple] = []
 
@@ -69,6 +86,10 @@ class FakeFirewall:
         self.calls.append(("delete", src, port))
         if self.fail_delete:
             return False
+        if self.lies_about_delete:
+            # 実機のufwは、仕様が一致しないと "Could not delete non-existent rule" を出して
+            # 終了コード0で終わる。戻り値だけを信じると「閉じた」と誤認する。
+            return True
         self.rules.pop((src, port), None)  # 既に無くても成功（ufwと同じく冪等）
         return True
 
@@ -76,8 +97,8 @@ class FakeFirewall:
         if not self.status_available:
             return None
         lines = ["Status: active", ""]
-        for (src, port), comment in self.rules.items():
-            lines.append(f"{port}/tcp                     ALLOW IN    {src:<24} # {comment}")
+        for n, ((src, port), comment) in enumerate(self.rules.items(), start=1):
+            lines.append(ufw_line(f"{port}/tcp", "ALLOW", src, comment, number=n))
         return lines + self.extra_lines
 
     def is_open(self, src, port):
@@ -364,6 +385,43 @@ class ReapTest(Base):
         self.assertTrue(self.manager.reap().ok)
         self.assertFalse(self.fw.is_open("192.168.40.39", 8765))
 
+    def test_delete_that_reports_success_but_leaves_the_rule_is_a_failure_not_a_success(self):
+        """`ufw delete` は一致しないと rc=0 で何も消さない。再読み込みで確認し、残っていれば
+        状態を消さずに失敗として扱う（状態だけ消えて開いたまま、を防ぐ）。"""
+        self.manager.add("192.168.40.39", 8765, ttl_sec=60)
+        self.clock.advance(61)
+        self.fw.lies_about_delete = True
+        result = self.manager.reap()
+        self.assertFalse(result.ok)
+        self.assertEqual(len(result.expired_failed), 1)
+        self.assertEqual(result.expired_removed, [])
+        self.assertEqual(len(self.store.read()), 1, "閉じたと確認できるまで状態を残す")
+        self.assertTrue(self.fw.is_open("192.168.40.39", 8765))
+        self.fw.lies_about_delete = False
+        self.assertTrue(self.manager.reap().ok)
+        self.assertFalse(self.fw.is_open("192.168.40.39", 8765))
+
+    def test_orphan_delete_that_leaves_the_rule_is_reported_as_failed(self):
+        self.fw.rules[("192.168.40.39", 8765)] = FLOW_RULE_TAG_PREFIX + "0badf00d"
+        self.fw.lies_about_delete = True
+        result = self.manager.reap()
+        self.assertEqual(result.orphans_removed, [])
+        self.assertEqual([r.port for r in result.orphans_failed], [8765])
+
+    def test_remove_with_a_delete_that_leaves_the_rule_revokes_trust_and_raises(self):
+        self.manager.add("192.168.40.39", 8765)
+        self.fw.lies_about_delete = True
+        with self.assertRaises(FlowError):
+            self.manager.remove("192.168.40.39", 8765)
+        self.assertFalse(self.store.is_authorized("192.168.40.39", 8765))
+        self.assertEqual(len(self.store.read()), 1, "ルールが残っている間は状態も残し、回収器が再試行する")
+
+    def test_unreadable_ufw_status_does_not_turn_a_successful_delete_into_a_failure(self):
+        self.manager.add("192.168.40.39", 8765, ttl_sec=60)
+        self.clock.advance(61)
+        self.fw.status_available = False
+        self.assertEqual(len(self.manager.reap().expired_removed), 1)
+
     def test_reap_is_idempotent(self):
         self.manager.add("192.168.40.39", 8765, ttl_sec=60)
         self.clock.advance(61)
@@ -422,6 +480,22 @@ class UfwParsingTest(unittest.TestCase):
 
     def test_real_manual_rule_and_auto_block_rules_are_not_flow_rules(self):
         self.assertEqual(parse_flow_rules(REAL_UFW_LINES), [])
+
+    def test_parser_reads_ufws_own_numbered_and_plain_formats(self):
+        """ufw status は numbered では `ALLOW IN`、通常は `ALLOW`（IN省略）と表示する。
+        list_rules() は numbered を使うが、パーサは両方を読めなければならない。"""
+        tag = FLOW_RULE_TAG_PREFIX + "ab12cd34"
+        for plain in (False, True):
+            lines = [
+                ufw_line("8765/tcp", "ALLOW", "192.168.40.39", tag, number=9, plain=plain),
+                ufw_line("Anywhere", "DENY", "192.168.40.39", "loki-protection:auto-block", number=1, plain=plain),
+            ]
+            self.assertEqual(
+                [(r.src, r.port, r.flow_id) for r in parse_flow_rules(lines)],
+                [("192.168.40.39", 8765, "ab12cd34")],
+                f"plain={plain}",
+            )
+            self.assertEqual(len(find_deny_rules(lines, "192.168.40.39")), 1, f"plain={plain}")
 
     def test_find_deny_rules_matches_the_source_ip_including_mapped_form(self):
         self.assertEqual(len(find_deny_rules(REAL_UFW_LINES, "192.168.40.39")), 1)
