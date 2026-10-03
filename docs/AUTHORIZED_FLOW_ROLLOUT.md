@@ -155,9 +155,10 @@ sudo ln -sfn /opt/loki-protection/current/venv/bin/loki-protection /usr/local/bi
 
 - **成功判定**（すべて）:
   1. `loki-protection --version` と `loki-protection allow-flow --help` が動く（一般ユーザーで可）。
-  2. `cd /tmp && python3 -c "import loki_protection"` が**失敗する**（editableが外れている）。`python3.13` でも同様。
+  2. `cd /tmp && python3 -c "import loki_protection"` が**失敗する**（editableが外れている）。
   3. `sudo loki-protection status` が「稼働中」。`systemctl show loki-protection -p MainPID,ActiveState` が不変（PID 1070、active）。
-  4. `ls /usr/local/lib/python3*/dist-packages | grep -i loki_protection` が空（`loki_killswitch` は**残る**のが正しい）。
+  4. `ls /usr/local/lib/python3.14/dist-packages | grep -i loki_protection` が空（`loki_killswitch` は**残る**のが正しい）。
+     > 実機（2026-10-03）では、`python3.13` のインタプリタは既に無く（`/usr/bin/python3.14` のみ）、`/usr/local/lib/python3.13/dist-packages` に古いeditableの残骸だけがある。どのインタプリタも読まないので無害で、`pip uninstall` もできない（スクリプトは `command -v` で飛ばす）。残骸は放置してよい。
   5. `readlink /usr/local/bin/loki-protection` が `/opt/loki-protection/current/venv/bin/loki-protection`。
 - **失敗時の復旧**（**オフライン**。旧版のvenvへ戻す）:
   ```bash
