@@ -36,6 +36,8 @@ class LokiProtectionDaemon:
         # T5-3: IntegrityMonitorへ渡し、config.json自体の改ざん検知に使う
         self._config_path = config_path
         self._stop_event = threading.Event()
+        # stop() の二重実行防止。_stop_event はSIGTERMハンドラも立てるため、ガードには使えない
+        self._stopped = False
         self._threads: list[threading.Thread] = []
 
         self._logger = setup_event_logger(
@@ -176,8 +178,9 @@ class LokiProtectionDaemon:
             self.stop()
 
     def stop(self) -> None:
-        if self._stop_event.is_set():
+        if self._stopped:
             return
+        self._stopped = True
         self._stop_event.set()
         sd_notify("STOPPING=1")
         for t in self._threads:

@@ -65,6 +65,35 @@ class DaemonCrashMarkerTest(unittest.TestCase):
             daemon2.stop()
             self.assertFalse(marker_path.exists())
 
+    def test_stop_after_signal_handler_still_runs_cleanup(self):
+        """SIGTERMハンドラは _stop_event を立ててから、メインループが stop() を呼ぶ。
+        stop() が「既に立っている」ことを理由に即returnすると、`systemctl restart` のたびに
+        クリーン停止の後始末（マーカー削除・daemon_stop・default-deny復元）が走らず、
+        次の起動が「異常終了からの復帰」(Critical)と誤判定される（2026-10-03、実機で発生）。"""
+        with TemporaryDirectory() as tmp:
+            marker_path = Path(tmp) / "alive"
+            cfg = _make_config(tmp)
+            daemon = LokiProtectionDaemon(cfg, dry_run=True, crash_marker_path=marker_path)
+            daemon._alert_manager = MagicMock()
+            daemon.start(foreground=False)
+            daemon._stop_event.set()  # シグナルハンドラが行うこと
+            daemon.stop()
+
+            event_types = [c.kwargs["event_type"] for c in daemon._alert_manager.alert.call_args_list]
+            self.assertIn("daemon_stop", event_types)
+            self.assertFalse(marker_path.exists(), "クリーン停止ではマーカーを消す")
+
+    def test_stop_is_idempotent(self):
+        with TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp)
+            daemon = LokiProtectionDaemon(cfg, dry_run=True, crash_marker_path=Path(tmp) / "alive")
+            daemon._alert_manager = MagicMock()
+            daemon.start(foreground=False)
+            daemon.stop()
+            daemon.stop()
+            stops = [c for c in daemon._alert_manager.alert.call_args_list if c.kwargs["event_type"] == "daemon_stop"]
+            self.assertEqual(len(stops), 1)
+
 
 class DaemonSdNotifyTest(unittest.TestCase):
     def test_ready_notify_sent_on_start(self):

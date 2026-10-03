@@ -409,6 +409,7 @@ systemdユニット（`loki_protection/systemd/`）はパッケージデータ�
 - **依存関係の最小化**: 外部ライブラリは `psutil` と `watchdog` のみ。遮断・通知は標準コマンド（`ufw`, `notify-send`）に委譲しています。
 - **堅牢性**: 各監視スレッドのループは try-except で保護されており、パースエラーや権限不足などの想定外の例外が発生してもデーモン全体が停止することはありません（開発時に、非root環境で `/root/.ssh` へのアクセス権限エラーによりスレッドがクラッシュする不具合を発見し修正済みです）。
 - **死活監視・自動復帰（T5-1、tamper resistance）**: systemdサービスは `Restart=always` + `WatchdogSec=30` で構成されています。
+  - **`systemctl stop` / `restart`（SIGTERM）はクリーン停止として扱います**: 停止時の後始末（default-deny復元・`chattr -i` 解除・許可フローの回収・`daemon_stop`・PID/マーカー削除）が走ります。以前のコードは、シグナルハンドラが停止フラグを先に立てるため後始末が即returnで飛ばされ、再起動のたびに次の起動が `daemon_unclean_restart`（Critical）と誤判定されていました（`tests/test_daemon.py` に回帰テストあり）。
   - **SIGKILL・OOM-kill等で強制終了した場合**: systemdが自動的にプロセスを再起動します（`RestartSec=5`）。再起動後、デーモンは前回の停止が正常（`systemctl stop`/`SIGTERM`）でなかったことをディスク上のマーカー（`/run/loki-protection.alive`）から検知し、`event_type: "daemon_unclean_restart"` の **Critical アラート**をログ・デスクトップ通知の両方に残します。
   - **プロセス全体がフリーズした場合**（カーネルレベルのデッドロック等でメインスレッドごと停止した場合）: `Type=notify` + `WatchdogSec=30` により、デーモンが15秒ごとに送るハートビート（`sd_notify(WATCHDOG=1)`）が30秒間途絶えるとsystemdが強制終了→自動再起動し、上記と同じCriticalアラートが記録されます。systemd管理下でない場合（`sudo loki-protection run` の直接起動等）は自動的に無効化され、通常通り動作します。
     - **既知の制約**: このハートビートはメインスレッド（0.5秒スリープループ）から送信されるため、個々の監視スレッド（NetworkMonitor等）だけが内部でハング（例: `psutil` 呼び出しが永久にブロックする等）した場合は検知できません（メインスレッド自体は動き続けているため）。スレッド単位のハング検知（各スレッドの最終応答時刻を追跡し、いずれかが停止したらハートビートを止める等）は未実装で、将来の改善候補です。
