@@ -18,6 +18,8 @@
   - `DENY IN ::ffff:127.0.0.1`
 - 開発は稼働側の作業ツリーでは行わない（`docs/DEPLOYMENT_SEPARATION.md`）。
 
+> **`sudo` でCLIを呼ぶときは絶対パス `/usr/local/bin/loki-protection` を使う。** このホストの `sudo` の `secure_path` に `/usr/local/bin` が無く、`sudo loki-protection` は `command not found` になる（2026-10-03のStage 3で確認。`scripts/install.sh` にも同じ注意がある）。
+
 ### UFW不変条件の確認（各段階の前後で実行）
 
 ```bash
@@ -156,7 +158,7 @@ sudo ln -sfn /opt/loki-protection/current/venv/bin/loki-protection /usr/local/bi
 - **成功判定**（すべて）:
   1. `loki-protection --version` と `loki-protection allow-flow --help` が動く（一般ユーザーで可）。
   2. `cd /tmp && python3 -c "import loki_protection"` が**失敗する**（editableが外れている）。
-  3. `sudo loki-protection status` が「稼働中」。`systemctl show loki-protection -p MainPID,ActiveState` が不変（PID 1070、active）。
+  3. `sudo /usr/local/bin/loki-protection status` が「稼働中」。`systemctl show loki-protection -p MainPID,ActiveState` が不変（PID 1070、active）。
   4. `ls /usr/local/lib/python3.14/dist-packages | grep -i loki_protection` が空（`loki_killswitch` は**残る**のが正しい）。
      > 実機（2026-10-03）では、`python3.13` のインタプリタは既に無く（`/usr/bin/python3.14` のみ）、`/usr/local/lib/python3.13/dist-packages` に古いeditableの残骸だけがある。どのインタプリタも読まないので無害で、`pip uninstall` もできない（スクリプトは `command -v` で飛ばす）。残骸は放置してよい。
   5. `readlink /usr/local/bin/loki-protection` が `/opt/loki-protection/current/venv/bin/loki-protection`。
@@ -173,7 +175,7 @@ sudo ln -sfn /opt/loki-protection/current/venv/bin/loki-protection /usr/local/bi
 ## Stage 3: 回収timerの登録【承認ゲート】
 
 ```bash
-sudo loki-protection install-flow-reaper
+sudo /usr/local/bin/loki-protection install-flow-reaper
 ```
 
 - **成功判定**（すべて）:
@@ -181,7 +183,7 @@ sudo loki-protection install-flow-reaper
   2. 手動で1回実行: `sudo systemctl start loki-protection-flow-reaper.service` →
      `systemctl show loki-protection-flow-reaper.service -p Result,ExecMainStatus` が `Result=success` / `ExecMainStatus=0`。
   3. `journalctl -u loki-protection-flow-reaper.service -n 20 --no-pager` に `Read-only file system` や `Traceback` が無い（サンドボックス設定 `ProtectSystem=full`・`ReadWritePaths` が効くかの確認。**この設定は実機で未検証**）。
-  4. `sudo loki-protection allow-flow status` が終了コード0（`echo $?`）。`/var/lib/loki-protection/authorized-flows.json.reaper-heartbeat` が作られ、`ok: true`。
+  4. `sudo /usr/local/bin/loki-protection allow-flow status` が終了コード0（`echo $?`）。`/var/lib/loki-protection/authorized-flows.json.reaper-heartbeat` が作られ、`ok: true`。
   5. UFW `diff` が空（許可が1件も無いので、回収は何も変えない）。
 - **失敗時の復旧**:
   ```bash
@@ -228,20 +230,20 @@ sudo systemctl restart loki-protection
 ```bash
 sudo sh -c 'umask 077; ufw status numbered > /root/ufw-before-stage5.txt'
 sudo cp -a /etc/ufw /root/ufw-backup-$(date +%Y%m%d%H%M%S)
-sudo loki-protection allow-flow add 192.168.40.39 8765 --ttl 1h --comment "VOD転送"   # 「既存の遮断ルールが残っています」と警告が出る（想定どおり）
-sudo loki-protection unblock 192.168.40.39                                          # 警告で挙がったdenyの解除
+sudo /usr/local/bin/loki-protection allow-flow add 192.168.40.39 8765 --ttl 1h --comment "VOD転送"   # 「既存の遮断ルールが残っています」と警告が出る（想定どおり）
+sudo /usr/local/bin/loki-protection unblock 192.168.40.39                                          # 警告で挙がったdenyの解除
 ```
 
 - **成功判定**（すべて）:
   1. UFW `diff`: **消えたのは `DENY IN 192.168.40.39` の1行だけ**、増えたのは
      `8765/tcp ALLOW IN 192.168.40.39 # loki-protection:flow:<ID>` の1行だけ。ほかは不変。
-  2. `sudo loki-protection allow-flow list` に `192.168.40.39 -> 8765/tcp` が `[有効]`、期限が約1時間後。
+  2. `sudo /usr/local/bin/loki-protection allow-flow list` に `192.168.40.39 -> 8765/tcp` が `[有効]`、期限が約1時間後。
   3. Surface（`192.168.40.39`）から `Test-NetConnection 192.168.40.118 -Port 8765` が `TcpTestSucceeded: True`。
   4. **6分以上後**（自動遮断の記憶 `block_cooldown_sec` = 300秒を超えたあと）にもう一度 `True`。
   5. `sudo grep "192.168.40.39" /var/log/loki-protection.log | tail` に `authorized_flow_connection` があり、**新しい `unknown_inbound_connection` が無い**。
 - **失敗時の復旧**:
   ```bash
-  sudo loki-protection allow-flow remove 192.168.40.39 8765
+  sudo /usr/local/bin/loki-protection allow-flow remove 192.168.40.39 8765
   sudo ufw insert 1 deny from 192.168.40.39 to any comment loki-protection:auto-block     # 解除したdenyを戻す（デーモンの自動遮断と同じ形式）
   ```
   バックアップ `/root/ufw-backup-*/user.rules` と `ufw status numbered` の保存を突き合わせて確認する。
@@ -261,7 +263,7 @@ sudo loki-protection unblock 192.168.40.39                                      
 > Stage 5 の `192.168.40.39:8765`（実運用の許可）を上書き・失効させない。UFWには一時的にこの1行だけが増減する。
 
 ```bash
-sudo loki-protection allow-flow add 192.0.2.1 65000 --ttl 2m --comment "reaper受け入れテスト"
+sudo /usr/local/bin/loki-protection allow-flow add 192.0.2.1 65000 --ttl 2m --comment "reaper受け入れテスト"
 sudo systemctl stop loki-protection            # ここからデーモン停止
 # TTL(2分) + 最大の遅れ(約1分15秒) + 余裕 = 約4分待つ
 sudo ufw status numbered | grep 'loki-protection:flow:'    # 4分後に、192.0.2.1 の行が消えていること（Stage 5 の許可は残る）
@@ -271,11 +273,11 @@ sudo systemctl start loki-protection           # 必ず再起動
 - **成功判定**（すべて）:
   1. 期限（2分）+ 90秒以内に、`ufw status numbered` から `192.0.2.1` の `loki-protection:flow:` ルールが消える（仕様の最大露出 約1分15秒 以内）。
   2. `journalctl -u loki-protection-flow-reaper.service --since "10 min ago" --no-pager` に、その回で許可を閉じた記録がある。
-  3. `sudo loki-protection allow-flow status` が終了コード0、heartbeatが新しい。
+  3. `sudo /usr/local/bin/loki-protection allow-flow status` が終了コード0、heartbeatが新しい。
   4. 再起動後 `systemctl is-active loki-protection` が `active`。
 - **失敗時の復旧**（デーモンは**先に起動**してから調べる）:
   1. `sudo systemctl start loki-protection`
-  2. `sudo loki-protection allow-flow reap`（その場で回収） → `sudo loki-protection allow-flow remove 192.0.2.1 65000`
+  2. `sudo /usr/local/bin/loki-protection allow-flow reap`（その場で回収） → `sudo /usr/local/bin/loki-protection allow-flow remove 192.0.2.1 65000`
   3. `journalctl -u loki-protection-flow-reaper.service` で原因を確認（サンドボックスの書き込み拒否、ufw実行権限など）。
   4. 閉じられなければ `ufw status numbered` でタグ付きルールを確認し、手動で削除（仕様を指定: `sudo ufw delete allow in proto tcp from 192.0.2.1 to any port 65000`）。
 
@@ -284,14 +286,14 @@ sudo systemctl start loki-protection           # 必ず再起動
 目的: timerが止まったとき、デーモンが気付いて通知することを確認する。
 
 ```bash
-sudo loki-protection allow-flow add 192.0.2.1 65000 --ttl 1h        # timerが稼働中のうちに作る（停止中は作れない。Stage 5 の許可とは別のエントリ）
+sudo /usr/local/bin/loki-protection allow-flow add 192.0.2.1 65000 --ttl 1h        # timerが稼働中のうちに作る（停止中は作れない。Stage 5 の許可とは別のエントリ）
 sudo systemctl stop loki-protection-flow-reaper.timer
 # 約4分待つ（heartbeat途絶3分 + デーモンの確認周期30秒 + 余裕）
-sudo loki-protection allow-flow status ; echo "exit=$?"                 # exit=1
+sudo /usr/local/bin/loki-protection allow-flow status ; echo "exit=$?"                 # exit=1
 sudo systemctl start loki-protection-flow-reaper.timer
 # 約2分待つ
-sudo loki-protection allow-flow status ; echo "exit=$?"                 # exit=0
-sudo loki-protection allow-flow remove 192.0.2.1 65000
+sudo /usr/local/bin/loki-protection allow-flow status ; echo "exit=$?"                 # exit=0
+sudo /usr/local/bin/loki-protection allow-flow remove 192.0.2.1 65000
 ```
 
 - **成功判定**（すべて）:
@@ -307,7 +309,7 @@ Surfaceでの転送が終わったら、許可を閉じる（Stage 5 の1時間�
 許可フローで置き換えたうえで、**承認を得て**削除する。
 
 ```bash
-sudo loki-protection allow-flow remove 192.168.40.39 8765
+sudo /usr/local/bin/loki-protection allow-flow remove 192.168.40.39 8765
 sudo sh -c 'umask 077; ufw status numbered > /root/ufw-before-stage8.txt'
 # ルール [7] の仕様: 192.168.40.118 8765/tcp ALLOW IN 192.168.40.39（コメント temporary-vod-transfer）
 sudo ufw delete allow in proto tcp from 192.168.40.39 to 192.168.40.118 port 8765
@@ -326,8 +328,8 @@ sudo ufw delete allow in proto tcp from 192.168.40.39 to 192.168.40.118 port 876
 
 ```bash
 # 1. 許可を閉じる（UFWルールも削除される）
-sudo loki-protection allow-flow list
-sudo loki-protection allow-flow remove <IP> <ポート>              # 一覧の各行について
+sudo /usr/local/bin/loki-protection allow-flow list
+sudo /usr/local/bin/loki-protection allow-flow remove <IP> <ポート>              # 一覧の各行について
 sudo ufw status numbered | grep 'loki-protection:flow:'          # 何も出なければOK
 # 2. timerを止めて、ユニットを削除
 sudo systemctl disable --now loki-protection-flow-reaper.timer
