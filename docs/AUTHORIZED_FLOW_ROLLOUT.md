@@ -102,14 +102,14 @@ echo "WORK=$WORK NEW_ID=$NEW_ID"                         # 以降のroot側コ�
 
 # 稼働側（root）: 一般ユーザーが書ける場所から直接インストールしない。root所有の場所へコピーして照合する
 sudo install -d -m 0755 -o root -g root /opt/loki-protection/releases
-sudo install -d -m 0700 -o root -g root /root/lp-staging
-sudo install -m 0644 -o root -g root $WORK/dist-new/*.whl /root/lp-staging/new.whl   # ファイル名は固定（globの取り違え防止）
-sudo install -m 0644 -o root -g root $WORK/dist-old/*.whl /root/lp-staging/old.whl
-sudo sha256sum /root/lp-staging/new.whl /root/lp-staging/old.whl      # 開発側の値と一致すること
+sudo install -d -m 0700 -o root -g root /root/lp-staging/new /root/lp-staging/old
+sudo install -m 0644 -o root -g root $WORK/dist-new/*.whl /root/lp-staging/new/   # wheelのファイル名は変えない（pipが名前を検証する）。新旧は別ディレクトリ
+sudo install -m 0644 -o root -g root $WORK/dist-old/*.whl /root/lp-staging/old/
+sudo sha256sum /root/lp-staging/new/*.whl /root/lp-staging/old/*.whl      # 開発側の値と一致すること
 for pair in "$NEW_ID:new" "$OLD_ID:old"; do
   id=${pair%%:*}; name=${pair#*:}
   sudo python3 -m venv --system-site-packages /opt/loki-protection/releases/$id/venv
-  sudo /opt/loki-protection/releases/$id/venv/bin/pip install --no-deps --no-index /root/lp-staging/$name.whl
+  sudo /opt/loki-protection/releases/$id/venv/bin/pip install --no-deps --no-index /root/lp-staging/$name/*.whl
 done
 ```
 
@@ -122,7 +122,7 @@ done
   6. `readlink /usr/local/bin/loki-protection` や `systemctl show loki-protection -p MainPID` が**変わっていない**（稼働側は無影響）。
 - **失敗時の復旧**: 新規に作ったディレクトリだけを名前で指定して削除する。
   `sudo rm -r /opt/loki-protection/releases/$NEW_ID /opt/loki-protection/releases/$OLD_ID`（この段階では誰も参照していない。
-  `/opt/loki-protection/current` はまだ存在しないはず）。`/root/lp-staging` の `new.whl` / `old.whl` も名前指定で削除。
+  `/opt/loki-protection/current` はまだ存在しないはず）。`/root/lp-staging/new` と `/root/lp-staging/old` も名前指定で削除。
 - UFW: **変更なし**（`diff` が空）。
 
 ## Stage 2: CLIの切替とeditableの解除【承認ゲート】
