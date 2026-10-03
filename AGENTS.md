@@ -15,8 +15,36 @@
   worktree のコードが読まれる。
 - **`master` は稼働側へ切り替えない**。`master` には許可フロー（実機未適用）が含まれる。実機への適用は
   `docs/AUTHORIZED_FLOW_ROLLOUT.md` の段階ごとに、ひろの承認を得てから行う。
-- 以下の「コミット規約」の「`master` へ直接コミット・push」は、**稼働側の作業ツリーには適用しない**（そこでは何も
+- 以下の「コミット規約」の「commit と push まで行う」は、**稼働側の作業ツリーには適用しない**（そこでは何も
   コミットしない）。許可フローの実装が適用承認を得るまでは、`feature/authorized-flow` で開発する。
+- ロールバックの基準点は `master` ではなく、タグ `pre-authorized-flow`（= `live/pre-authorized-flow`、旧コード）。
+  `master` は許可フロー実装を既に含む（`feature/authorized-flow` は `master` に数コミット足したもの）。
+  `master` へのマージ・push は、ひろの明示的な指示があるときだけ行う。
+
+## 実機への適用は人間の承認制（エージェントの禁止事項）
+
+開発作業（開発ブランチ・worktree 内のコード/ドキュメント変更、ユニットテスト、静的解析、`/tmp` や
+スクラッチ領域でのwheelビルド・venv作成、読み取り専用のコマンド）は、原則として承認なしで行ってよい。
+次の**実機への適用**は、**ひろの明示的な承認なしに実行しない**（承認は、その操作・その段階ごとに取る。
+前の承認は次に持ち越さない）。必要になったら、実行せずにコマンドと理由・影響・ロールバック方法を報告する。
+
+- systemd: unitの追加・変更・削除、`daemon-reload`、サービス・timerの起動/停止/再起動/enable/disable
+  （`loki-protection`、`loki-protection-flow-reaper`、および他のLoki系サービス）
+- ファイアウォール: UFW、iptables/nftables のルールの追加・削除・変更、`ufw enable/disable/reload`
+  （`ufw status` のような読み取りは可）
+- インストール/アンインストール: `pip install/uninstall`（venv外）、`install.sh` / `uninstall.sh`、
+  `install-service` / `install-flow-reaper` / `uninstall-service`、`/usr/local/bin`・`/opt` への配置、リンクの付け替え
+- 本番の設定・状態・ログ: `/etc/loki-protection`、`/etc/ufw`、`/var/lib/loki-protection`、`/var/log/loki-protection.log`、
+  `/etc/systemd/system` の変更・上書き・削除
+- 実機に影響するCLI: `loki-protection` の `block` / `unblock` / `whitelist` / `allow-flow add|remove|reap` /
+  `restore-firewall` / `unlock-files` などを、`--dry-run` なしで実行すること（`--dry-run` はUFWに触れない約束だが、
+  実機の状態ファイル・ログには触れうるため、迷ったら報告する）
+- 既存のネットワーク接続に影響する操作（VPN、ルーティング、インターフェースの変更）
+
+次も禁止する: 既存の安全機構（default-deny、自動遮断、通知、break-glass、ロールバック手順、`REAPER_*` の見積りと
+unitの整合を確かめるテスト）の**無断での無効化・弱体化**。テストは、通すために基準を弱めない
+（`~/projects/AGENTS.md` の「Agent behavior」と同じ）。実機適用の手順書は `docs/AUTHORIZED_FLOW_ROLLOUT.md`
+（各Stageが承認ゲート）。
 
 ## 開発ルール
 
@@ -27,7 +55,8 @@
 コーディングは1回きりの「直線」ではなく、チェックが通るまで回す「ループ」で行う:
 
 1. 【変更】コードを修正・追加する。
-2. 【検証】`npm test` と `npm run build` を実行する（Rust を触ったら `cargo clippy` も）。
+2. 【検証】`python3 -m pytest` を実行する（worktree のルートで実行すると、稼働側ではなくworktreeのコードが読まれる）。
+   配備物（wheel・同梱ファイル）に関わる変更では、`git archive` したクリーンなディレクトリでwheelをビルドし、スクラッチの venv で動作確認する。
 3. 【修正】失敗したらエラーログを読み、原因を特定して直し、手順2へ戻る。
 
 停止条件:

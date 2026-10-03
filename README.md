@@ -173,7 +173,7 @@ T1-1のegress検知を「予防」に格上げする機能です。許可した�
 - **`log_append_only`（既定 `false`, opt-in）**: ログファイル（`log_path`）へ `chattr +a` を付与し、削除・過去分の上書きを防ぎます。
   - ローテーション（`RotatingFileHandler`、既定10MBごと）時はカーネルが append-only ファイルの rename・unlink を拒否するため、Loki Protection はアクティブなログファイルだけでなく、既にローテーション済みの世代ファイル（`.1`〜`.backupCount`。世代シフトの際にrenameまたは上書き削除の対象になるため）も含めて一時的に `-a` を外してからローテーションし、完了後に全世代へ `+a` を再付与します（2回目以降のローテーションでも欠けなく保護されます）。
   - `chattr` が利用できない環境（コマンド未インストール等）では警告ログを出して通常のログ出力は継続します（デーモンは停止しません）。
-  - `CAP_LINUX_IMMUTABLE` 権限が必要です（`systemd/loki-protection.service` の `CapabilityBoundingSet` には既定で含まれています）。
+  - `CAP_LINUX_IMMUTABLE` 権限が必要です（`loki_protection/systemd/loki-protection.service` の `CapabilityBoundingSet` には既定で含まれています）。
   - 有効化すると、ログファイルの手動削除やローテーション世代数（`backupCount=5`）を超えた古いログの自動削除にも `chattr -a` の解除が必要になる点に注意してください。
   - **検証状況**: ユニットテストは `chattr` 呼び出し自体をモック化しているため、実際の `chattr -a`/`+a` とファイル rename の相互作用（append-onlyファイルのrename拒否・O_APPENDでの書き込み継続等）は、この開発環境にroot権限で稼働できる実機が無く検証できていません（T5-2の`systemd-analyze security`と同様の制約）。導入時は非本番環境で `sudo loki-protection run` を実際に動かし、10MBを超えるログ出力でローテーションを発生させ、`lsattr` で `.log` と `.log.1`〜`.5` すべてに `a` 属性が付与されることを確認してください。
 - **`log_group_readable_group`（既定 `null`, opt-in）**: 指定したグループ名にログファイル（`log_path`）の所有グループを変更し、`0640`（グループ読み取り可）にします。ai-edr/Loki Watchtowerのような、root権限を持たない読み取り専用の外部ツールにログを渡すための対応です。
@@ -360,7 +360,7 @@ UFWのルールは再起動後も残るため、デーモンが止まってい�
 #### 回収の遅れと露出時間（仕様）
 
 - **デーモンが動いている間**: 期限が切れた瞬間に、状態ファイル上の期限判定で信頼は失効します（`authorized_flow_connection` は記録されず、通常の検知ポリシーに戻る）。UFWルールはデーモン内の補助スレッドが `reap_interval_sec`（既定30秒）以内に閉じます。
-- **デーモンが停止している間**: 監視そのものが止まっているため、UFWの許可ルールだけが残ります。独立timerが次に回るまで、**TTL経過後も最大でおよそ1分15秒**（周期60秒＋`AccuracySec` 5秒＋1回の実行10秒）許可ルールが開いたままになりえます。この値は `systemd/loki-protection-flow-reaper.timer` の値から導いており（`tests/test_authorized_flows.py` が突き合わせ、最悪位相のシミュレーションでも検証）、timerの周期を変えたら見積りも更新が必要です。
+- **デーモンが停止している間**: 監視そのものが止まっているため、UFWの許可ルールだけが残ります。独立timerが次に回るまで、**TTL経過後も最大でおよそ1分15秒**（周期60秒＋`AccuracySec` 5秒＋1回の実行10秒）許可ルールが開いたままになりえます。この値は `loki_protection/systemd/loki-protection-flow-reaper.timer` の値から導いており（`tests/test_authorized_flows.py` が突き合わせ、最悪位相のシミュレーションでも検証）、timerの周期を変えたら見積りも更新が必要です。
 - 露出を小さくしたい場合は、TTLを必要最小限にし、使い終わったら `allow-flow remove` で即時に閉じてください。
 
 #### 回収timer（reaper）自体が止まった場合の検知と復旧
@@ -392,6 +392,9 @@ sudo mv /var/lib/loki-protection/authorized-flows.json /var/lib/loki-protection/
 sudo rm -f /var/lib/loki-protection/authorized-flows.json.lock /var/lib/loki-protection/authorized-flows.json.reaper-heartbeat
 ```
 
+systemdユニット（`loki_protection/systemd/`）はパッケージデータとして同梱されるため、非editable（wheel）の配備でも `install-service` / `install-flow-reaper` が動きます。`install-flow-reaper` は `systemctl` の `daemon-reload` / `enable --now` が失敗すると、エラーを表示して終了コード1で終わります。
+旧版への戻しは、`/opt/loki-protection/releases/` に旧版のvenvを置いておけば、`current` の向きを戻して再起動するだけ（オフライン）で行えます。
+
 コードを旧版へ戻す手順と、実機適用の段階ごとの成功判定・復旧方法は `docs/AUTHORIZED_FLOW_ROLLOUT.md`、開発環境と稼働環境の分離は `docs/DEPLOYMENT_SEPARATION.md` を参照してください。
 
 制約と注意:
@@ -418,7 +421,7 @@ sudo rm -f /var/lib/loki-protection/authorized-flows.json.lock /var/lib/loki-pro
     sudo journalctl -u loki-protection -n 20   # daemon_unclean_restart のCriticalログを確認
     ```
 
-- **systemdサービスのハードニング（T5-2）**: `systemd/loki-protection.service` に以下のサンドボックス設定を適用しています。
+- **systemdサービスのハードニング（T5-2）**: `loki_protection/systemd/loki-protection.service` に以下のサンドボックス設定を適用しています。
   - `NoNewPrivileges=true`（root実行と両立: 既に持つroot権限は制限されず、setuidバイナリ経由の権限追加取得のみを禁止）
   - `ProtectSystem=full`（`/usr`, `/boot`, `/efi`, `/etc` を読み取り専用化）+ `ProtectHome=read-only`（`/home`, `/root`, `/run/user` を読み取り専用化）
   - `ReadWritePaths=/etc/loki-protection /etc/passwd /etc/shadow -/etc/ufw -/root/.ssh`（Loki Protection自身の設定・UFWルールファイル・既定の`protection_mode: immutable`対象への書き込みに必要な範囲のみ許可。`/etc/ufw`と`/root/.ssh`は`-`プレフィックスにより、ufw未インストールやSSH鍵未作成でパスが存在しない環境でも起動失敗にならないようにしています）
@@ -463,8 +466,8 @@ loki_protection/
   process_monitor.py   モジュールB-2: root権限プロセス監査
   sd_watchdog.py        systemd死活監視連携（sd_notify, クラッシュマーカー）
 config/config.example.json  設定ファイルのテンプレート
-systemd/loki-protection.service
-systemd/loki-protection-flow-reaper.service, .timer   許可フローの期限切れ回収（デーモンから独立）
+loki_protection/systemd/loki-protection.service
+loki_protection/systemd/loki-protection-flow-reaper.service, .timer   許可フローの期限切れ回収（デーモンから独立）
 scripts/install.sh, uninstall.sh
 tests/                 単体テスト（pytest）
 ```

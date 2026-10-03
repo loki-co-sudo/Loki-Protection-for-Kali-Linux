@@ -28,7 +28,10 @@ from .firewall import FirewallController, FirewallError
 _SYSTEMD_UNIT_NAME = "loki-protection.service"
 _FLOW_REAPER_UNITS = ("loki-protection-flow-reaper.service", "loki-protection-flow-reaper.timer")
 _FLOW_REAPER_TIMER = "loki-protection-flow-reaper.timer"
-_PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+# systemdユニットはパッケージデータとして同梱する（wheelの非editableインストールでも見つかるように、
+# プロジェクトルートではなくこのパッケージ内を参照する）
+_UNIT_DIR = Path(__file__).resolve().parent / "systemd"
+_SYSTEMD_SYSTEM_DIR = Path("/etc/systemd/system")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -413,16 +416,24 @@ def _cmd_install_flow_reaper(args: argparse.Namespace) -> int:
         print("root権限で実行してください（例: sudo loki-protection install-flow-reaper）", file=sys.stderr)
         return 1
     for name in _FLOW_REAPER_UNITS:
-        src = _PACKAGE_ROOT / "systemd" / name
+        src = _UNIT_DIR / name
         if not src.exists():
             print(f"systemdユニットファイルが見つかりません: {src}", file=sys.stderr)
             return 1
     for name in _FLOW_REAPER_UNITS:
-        (Path("/etc/systemd/system") / name).write_text(
-            (_PACKAGE_ROOT / "systemd" / name).read_text(encoding="utf-8"), encoding="utf-8"
+        (_SYSTEMD_SYSTEM_DIR / name).write_text(
+            (_UNIT_DIR / name).read_text(encoding="utf-8"), encoding="utf-8"
         )
-    subprocess.run(["systemctl", "daemon-reload"], check=False)
-    subprocess.run(["systemctl", "enable", "--now", _FLOW_REAPER_TIMER], check=False)
+    # systemctlの失敗（サンドボックス・unit構文エラー等）を成功と誤認しない。許可フローの作成は
+    # timerの稼働を前提にしているため、起動できなかった場合は非0で終了する。
+    for step in (["daemon-reload"], ["enable", "--now", _FLOW_REAPER_TIMER]):
+        if subprocess.run(["systemctl", *step], check=False).returncode != 0:
+            print(
+                f"エラー: systemctl {' '.join(step)} に失敗しました。"
+                f"確認: systemctl status {_FLOW_REAPER_TIMER}",
+                file=sys.stderr,
+            )
+            return 1
     print(f"{_FLOW_REAPER_TIMER} を登録して起動しました（1分ごとに期限切れの許可を回収します）")
     return 0
 
@@ -464,8 +475,8 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
 
     init_default_config(args.config)
 
-    unit_src = _PACKAGE_ROOT / "systemd" / _SYSTEMD_UNIT_NAME
-    unit_dst = Path("/etc/systemd/system") / _SYSTEMD_UNIT_NAME
+    unit_src = _UNIT_DIR / _SYSTEMD_UNIT_NAME
+    unit_dst = _SYSTEMD_SYSTEM_DIR / _SYSTEMD_UNIT_NAME
     if not unit_src.exists():
         print(f"systemdユニットファイルが見つかりません: {unit_src}", file=sys.stderr)
         return 1
@@ -485,7 +496,7 @@ def _cmd_uninstall_service(args: argparse.Namespace) -> int:
 
     subprocess.run(["systemctl", "stop", _SYSTEMD_UNIT_NAME], check=False)
     subprocess.run(["systemctl", "disable", _SYSTEMD_UNIT_NAME], check=False)
-    unit_dst = Path("/etc/systemd/system") / _SYSTEMD_UNIT_NAME
+    unit_dst = _SYSTEMD_SYSTEM_DIR / _SYSTEMD_UNIT_NAME
     unit_dst.unlink(missing_ok=True)
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     print(f"{_SYSTEMD_UNIT_NAME} の登録を解除しました")

@@ -568,7 +568,7 @@ def _seconds(value):
 
 
 class SystemdUnitsTest(unittest.TestCase):
-    ROOT = Path(__file__).resolve().parent.parent / "systemd"
+    ROOT = Path(__file__).resolve().parent.parent / "loki_protection" / "systemd"
 
     def test_reaper_is_independent_of_the_daemon_and_runs_every_minute(self):
         service = (self.ROOT / "loki-protection-flow-reaper.service").read_text(encoding="utf-8")

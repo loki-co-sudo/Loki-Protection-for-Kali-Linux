@@ -19,8 +19,8 @@ if ! command -v notify-send >/dev/null 2>&1; then
 fi
 
 echo "== Python パッケージのインストール =="
-# systemd/loki-protection.service 等、パッケージ外のリソースをプロジェクトルートから
-# 参照する設計（cli.py の _PACKAGE_ROOT）のため editable インストールが必須。
+# systemdユニットはパッケージデータ（loki_protection/systemd/）として同梱されている。
+# このスクリプトは開発用のeditableインストール。非editableの配備は docs/AUTHORIZED_FLOW_ROLLOUT.md を参照。
 python3 -m pip install --break-system-packages -e "$PROJECT_ROOT"
 
 echo "== 設定ファイルの作成 =="

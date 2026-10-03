@@ -20,5 +20,8 @@ loki-protection = "loki_protection.cli:main"
 [tool.setuptools.packages.find]
 include = ["loki_protection*"]
 
+[tool.setuptools.package-data]
+loki_protection = ["systemd/*.service", "systemd/*.timer"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

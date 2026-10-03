@@ -44,7 +44,7 @@ MAX_TTL_SEC = 86400
 FLOW_RULE_TAG_PREFIX = "loki-protection:flow:"
 STATE_VERSION = 1
 
-# 独立した回収timer（systemd/loki-protection-flow-reaper.timer）の周期。ユニットの
+# 独立した回収timer（loki_protection/systemd/loki-protection-flow-reaper.timer）の周期。ユニットの
 # OnUnitActiveSec / AccuracySec と一致させる（tests/test_authorized_flows.py が突き合わせる）。
 REAPER_INTERVAL_SEC = 60
 REAPER_ACCURACY_SEC = 5

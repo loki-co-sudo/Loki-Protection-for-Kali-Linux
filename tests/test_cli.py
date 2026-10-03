@@ -253,5 +253,47 @@ class AllowFlowCommandTest(unittest.TestCase):
         self.assertEqual(parser.parse_args(["unblock", "1.2.3.4"]).command, "unblock")
 
 
+class InstallUnitsTest(unittest.TestCase):
+    """非editable（wheel）配備でもユニットが見つかり、systemctl失敗を成功と誤認しない。"""
+
+    def test_unit_files_ship_inside_the_package(self):
+        for name in ("loki-protection.service", *cli._FLOW_REAPER_UNITS):
+            self.assertTrue((cli._UNIT_DIR / name).is_file(), name)
+        self.assertEqual(cli._UNIT_DIR.parent, Path(cli.__file__).resolve().parent)
+
+    def test_pyproject_declares_the_units_as_package_data(self):
+        text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn("[tool.setuptools.package-data]", text)
+        self.assertIn("systemd/*.service", text)
+        self.assertIn("systemd/*.timer", text)
+
+    def _install(self, returncodes):
+        with TemporaryDirectory() as d:
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                return mock.Mock(returncode=returncodes.get(cmd[1], 0))
+
+            with mock.patch.object(cli, "_is_root", return_value=True), mock.patch.object(
+                cli, "_SYSTEMD_SYSTEM_DIR", Path(d)
+            ), mock.patch.object(cli.subprocess, "run", side_effect=fake_run):
+                rc = cli.main(["install-flow-reaper"])
+            installed = sorted(p.name for p in Path(d).iterdir())
+        return rc, calls, installed
+
+    def test_install_flow_reaper_copies_both_units_and_enables_the_timer(self):
+        rc, calls, installed = self._install({})
+        self.assertEqual(rc, 0)
+        self.assertEqual(installed, sorted(cli._FLOW_REAPER_UNITS))
+        self.assertIn(["systemctl", "enable", "--now", cli._FLOW_REAPER_TIMER], calls)
+
+    def test_install_flow_reaper_fails_when_systemctl_fails(self):
+        rc, _, _ = self._install({"enable": 1})
+        self.assertEqual(rc, 1)
+        rc, _, _ = self._install({"daemon-reload": 1})
+        self.assertEqual(rc, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
