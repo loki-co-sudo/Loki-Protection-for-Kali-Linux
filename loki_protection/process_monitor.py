@@ -19,6 +19,19 @@ from .alerting import AlertManager
 _NOISY_PARENT_NAMES = {"systemd-udevd", "systemd-userdbd"}
 
 
+# Loki Protection自身が実行する読み取り専用コマンド（完全一致のみ。`_is_ignored` を参照）
+_BUILTIN_IGNORED_CMDLINES = frozenset(
+    {
+        "/usr/bin/python3 /usr/sbin/ufw status numbered",
+        "/usr/sbin/ufw status numbered",
+    }
+)
+
+
+def _is_expected_ufw_exe(exe: str) -> bool:
+    return exe == "/usr/sbin/ufw" or exe.startswith("/usr/bin/python3")
+
+
 class ProcessMonitor(threading.Thread):
     def __init__(
         self,
@@ -164,6 +177,14 @@ class ProcessMonitor(threading.Thread):
         return False
 
     def _is_ignored(self, cmd_str: str, exe: str | None) -> bool:
+        # 許可フローの回収（独立timerが毎分、デーモンも定期的に）が実行する読み取り専用の
+        # `ufw status numbered` は、設定に依らず除外する。ufwはpython3経由で起動するため
+        # suspicious_names の python3 に自己一致し、毎分Critical通知が出る（2026-10-04、実機で
+        # 発生）。設定の ignore_cmdline_substrings は実機のconfigが既定値を置き換えるため、
+        # 既定値の追記だけでは効かない。部分一致だと `bash -c "... ufw status numbered"` のような
+        # 偽装も通るので、**コマンドライン全体が完全一致**し、実行ファイルも想定どおりの場合に限る。
+        if cmd_str in _BUILTIN_IGNORED_CMDLINES and exe is not None and _is_expected_ufw_exe(exe):
+            return True
         if any(sub in cmd_str for sub in self._ignore_cmdline_substrings):
             return True
         if exe and any(exe == p or exe.startswith(p.rstrip("/") + "/") for p in self._ignore_paths):

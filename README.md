@@ -32,6 +32,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 - root権限で新規に起動したプロセスを毎秒監査し、`nc` / `bash` / `python3` などの不審なプロセス名を持つプロセスが root 権限で起動した場合に Critical アラート
   - 判定は real UID と effective UID の**どちらか**が 0 なら対象（real だけを見ると、suid バイナリ経由の昇格 ── real は一般ユーザーのまま effective だけ root ── を見逃すため）
   - **カーネルスレッドの除外**: `kthreadd`（PID 2）の子プロセス、または実行ファイルの実体を持たないプロセス（`kworker` 等）は監視対象から除外します
+  - **自身の `ufw status numbered` の除外**: 許可フローの回収（独立timerが毎分、デーモンも定期的）が実行する読み取り専用の `ufw status numbered` は、`python3` 経由で起動するため不審プロセスに自己一致してしまいます。設定（`ignore_cmdline_substrings`）に依らず、**コマンドライン全体が `/usr/bin/python3 /usr/sbin/ufw status numbered`（または `/usr/sbin/ufw status numbered`）に完全一致し、実行ファイルが `/usr/bin/python3*` か `/usr/sbin/ufw` の場合だけ**除外します（部分一致にしないのは、`bash -c "... ufw status numbered"` のような偽装を通さないため）。`ufw allow` / `delete` など、ルールを変更する呼び出しは除外しません
   - **systemdワーカープールの除外**: `systemd-udevd` / `systemd-userdbd` の子として大量に生成・消滅する短命ワーカー（`(udev-worker)`, `systemd-userwork:` 等）も除外します。これらはroot権限で見ると実在する正当なバイナリ（`/usr/bin/udevadm`, `/usr/lib/systemd/systemd-userwork`）を指すため「実行ファイルの有無」では判別できず、親プロセス名で判定します
   - 上記いずれも通常運用で常時大量に生成・消滅するため、全件を通知すると実質的なノイズになり、本来検知したい不審プロセスの通知が埋もれてしまいます（2026-09-19 実機で確認）
 - **相互ホワイトリスト（`process.ignore_paths` / `ignore_cmdline_substrings`, `integrity.ignore_paths`）**: Loki Hearing (ai-edr) 等、同一ホストで併用する正当なroot権限ツールとの誤検知を抑制。詳細は「4. 安全に使うための注意事項」の「Loki Hearing (ai-edr) と併用する場合の推奨設定」を参照
