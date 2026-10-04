@@ -28,6 +28,49 @@ _BUILTIN_IGNORED_CMDLINES = frozenset(
 )
 
 
+# OS標準のパッケージ管理（apt/dpkg/自動更新）。更新中は、メンテナンススクリプトが py3compile・
+# grub-mkconfig・mktexlsr・cnf-update-db 等、無数のシェル/python3をroot権限で起動する。個別の
+# コマンドを除外してもパッケージが増えるたびに再発する（INC-20260921-001、2026-10-05に再発）ため、
+# 「信頼できる更新プロセスの子孫か」で判定する。判定は厳格にする（`_is_trusted_package_process`）。
+_TRUSTED_PACKAGE_EXES = frozenset(
+    {"/usr/bin/dpkg", "/usr/bin/apt", "/usr/bin/apt-get", "/usr/bin/aptitude"}
+)
+# 実行ファイルではなく「スクリプト」として動くもの。インタプリタ + このパスで起動し、かつ
+# スクリプト自身がrootの所有で他者に書き込めない場合だけ信頼する。
+_TRUSTED_PACKAGE_SCRIPTS = frozenset(
+    {
+        "/usr/lib/apt/apt.systemd.daily",
+        "/usr/lib/php/sessionclean",
+        "/usr/local/sbin/kali-auto-update.sh",
+        "/usr/bin/unattended-upgrade",
+    }
+)
+_TRUSTED_INTERPRETERS = frozenset(
+    {"/bin/sh", "/usr/bin/sh", "/bin/dash", "/usr/bin/dash", "/bin/bash", "/usr/bin/bash", "/usr/bin/python3"}
+)
+_MAX_ANCESTOR_DEPTH = 12
+
+
+def _script_is_root_protected(script: str) -> bool:
+    """スクリプトが実在し、rootの所有で、グループ/その他から書き込めず、シンボリックリンク経由で
+    /usr 外へ向いていないこと。一般ユーザーが同じパス名のスクリプトを差し替えて信頼を得るのを防ぐ。"""
+    try:
+        real = os.path.realpath(script)
+        st = os.stat(real)
+    except OSError:
+        return False
+    return st.st_uid == 0 and not (st.st_mode & 0o022) and real.startswith("/usr/")
+
+
+def _is_trusted_package_process(cmdline: list[str], exe: str | None) -> bool:
+    if exe is not None and exe in _TRUSTED_PACKAGE_EXES:
+        return True
+    if not cmdline or cmdline[0] not in _TRUSTED_INTERPRETERS:
+        return False
+    script = next((a for a in cmdline[1:] if not a.startswith("-")), None)
+    return script in _TRUSTED_PACKAGE_SCRIPTS and _script_is_root_protected(script)
+
+
 def _is_expected_ufw_exe(exe: str) -> bool:
     return exe == "/usr/sbin/ufw" or exe.startswith("/usr/bin/python3")
 
@@ -119,7 +162,11 @@ class ProcessMonitor(threading.Thread):
 
         # T4-1: ai-edr等、既知の正当なroot権限ツールはCritical判定から除外する
         # （root起動ログ自体は無害なので log_all_root_spawns による通常記録は継続する）
-        is_suspicious = not self._is_ignored(cmd_str, exe) and self._is_suspicious(name, cmdline)
+        is_suspicious = (
+            not self._is_ignored(cmd_str, exe)
+            and self._is_suspicious(name, cmdline)
+            and not self._is_package_management_activity(pid, cmdline, exe, ppid)
+        )
 
         if self._log_all_root_spawns:
             self._alert.alert(
@@ -158,6 +205,29 @@ class ProcessMonitor(threading.Thread):
                 message=f"{cmd_str} (PID {pid}) がroot権限で起動しました",
                 details={"pid": pid, "ppid": ppid, "name": name, "cmdline": cmd_str},
             )
+
+    def _is_package_management_activity(self, pid: int, cmdline: list[str], exe: str | None, ppid: int | None) -> bool:
+        """自分自身、または祖先のどれかが、rootで動くOS標準のパッケージ管理プロセスか。
+
+        祖先を辿れない（親が既に終了して孤児化した等）場合は信頼せず、従来どおり検知する
+        （見逃しより誤検知を選ぶ側に倒す）。祖先もrootのeuidであることを要求する。"""
+        if _is_trusted_package_process(cmdline, exe):
+            return True
+        current = ppid
+        for _ in range(_MAX_ANCESTOR_DEPTH):
+            if current is None or current <= 1:
+                return False
+            try:
+                parent = psutil.Process(current)
+                uids = parent.uids()
+                if uids.effective != 0:
+                    return False
+                if _is_trusted_package_process(parent.cmdline(), parent.exe()):
+                    return True
+                current = parent.ppid()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                return False
+        return False
 
     def _has_noisy_parent(self, ppid: int | None) -> bool:
         if ppid is None:

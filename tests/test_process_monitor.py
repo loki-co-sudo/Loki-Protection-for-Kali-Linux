@@ -232,6 +232,98 @@ class ProcessMonitorOwnUfwStatusTest(unittest.TestCase):
         self.assertEqual(len(self._criticals(procs)), 1)
 
 
+class ProcessMonitorPackageManagementTest(unittest.TestCase):
+    """apt/dpkg/自動更新が起動するメンテナンススクリプトをCriticalにしない（INC-20260921-001、
+    2026-10-05に再発）。ただし判定は「rootで動く信頼できる更新プロセスの子孫」に限る。"""
+
+    def _tree(self, nodes):
+        """nodes: {pid: (ppid, cmdline, exe, euid)} から psutil.Process の差し替えを作る。"""
+        def factory(pid):
+            if pid not in nodes:
+                raise psutil.NoSuchProcess(pid)
+            ppid, cmdline, exe, euid = nodes[pid]
+            return SimpleNamespace(
+                uids=lambda: SimpleNamespace(real=euid, effective=euid),
+                name=lambda: (exe or "").rsplit("/", 1)[-1],
+                cmdline=lambda: cmdline,
+                exe=lambda: exe,
+                ppid=lambda: ppid,
+            )
+        return factory
+
+    def _criticals(self, proc, nodes, script_protected=True):
+        monitor, alert_manager = _make_monitor()
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[]):
+            monitor._scan()
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[proc]), patch(
+            "loki_protection.process_monitor.psutil.Process", side_effect=self._tree(nodes)
+        ), patch("loki_protection.process_monitor._script_is_root_protected", return_value=script_protected):
+            monitor._scan()
+        return [c.kwargs for c in alert_manager.alert.call_args_list if c.kwargs["severity"] == "critical"]
+
+    DPKG = (1, ["/usr/bin/dpkg", "--configure", "-a"], "/usr/bin/dpkg", 0)
+
+    def test_maintainer_script_under_dpkg_is_not_critical(self):
+        nodes = {
+            500: self.DPKG,
+            501: (500, ["/bin/sh", "/var/lib/dpkg/info/python3.postinst", "configure"], "/usr/bin/dash", 0),
+        }
+        proc = _proc(502, "python3", 0, ppid=501, exe="/usr/bin/python3.14",
+                     cmdline=["/usr/bin/python3", "/usr/bin/py3compile", "-p", "theharvester"])
+        self.assertEqual(self._criticals(proc, nodes), [])
+
+    def test_grandchild_deep_in_the_update_tree_is_not_critical(self):
+        nodes = {
+            500: (1, ["/bin/bash", "/usr/local/sbin/kali-auto-update.sh"], "/usr/bin/bash", 0),
+            501: (500, ["apt-get", "-y", "dist-upgrade"], "/usr/bin/apt-get", 0),
+            502: (501, ["/usr/bin/dpkg", "--unpack"], "/usr/bin/dpkg", 0),
+            503: (502, ["/bin/sh", "/etc/grub.d/10_linux"], "/usr/bin/dash", 0),
+        }
+        proc = _proc(504, "sh", 0, ppid=503, exe="/usr/bin/dash", cmdline=["sh", "-c", "grub-probe"])
+        self.assertEqual(self._criticals(proc, nodes), [])
+
+    def test_trusted_system_script_itself_is_not_critical(self):
+        proc = _proc(600, "bash", 0, ppid=1, exe="/usr/bin/bash",
+                     cmdline=["/bin/bash", "-e", "/usr/lib/php/sessionclean"])
+        self.assertEqual(self._criticals(proc, {}), [])
+
+    def test_trusted_script_name_is_not_enough_when_the_file_is_not_root_protected(self):
+        proc = _proc(601, "bash", 0, ppid=1, exe="/usr/bin/bash",
+                     cmdline=["/bin/bash", "-e", "/usr/lib/php/sessionclean"])
+        self.assertEqual(len(self._criticals(proc, {}, script_protected=False)), 1)
+
+    def test_unrelated_parent_chain_is_still_critical(self):
+        nodes = {700: (1, ["/usr/sbin/sshd"], "/usr/sbin/sshd", 0)}
+        proc = _proc(701, "bash", 0, ppid=700, exe="/usr/bin/bash", cmdline=["bash", "-i"])
+        self.assertEqual(len(self._criticals(proc, nodes)), 1)
+
+    def test_orphan_with_unreadable_parent_is_still_critical(self):
+        proc = _proc(702, "nc", 0, ppid=9999, exe="/usr/bin/nc", cmdline=["nc", "-e", "/bin/sh", "x", "1"])
+        self.assertEqual(len(self._criticals(proc, {})), 1)
+
+    def test_dpkg_named_process_from_another_executable_is_not_trusted(self):
+        nodes = {800: (1, ["/usr/bin/dpkg"], "/tmp/evil/dpkg", 0)}
+        proc = _proc(801, "bash", 0, ppid=800, exe="/usr/bin/bash", cmdline=["bash", "-i"])
+        self.assertEqual(len(self._criticals(proc, nodes)), 1)
+
+    def test_non_root_ancestor_is_not_trusted(self):
+        nodes = {900: (1, ["/usr/bin/apt-get", "update"], "/usr/bin/apt-get", 1000)}
+        proc = _proc(901, "bash", 0, ppid=900, exe="/usr/bin/bash", cmdline=["bash", "-i"], euid=0)
+        self.assertEqual(len(self._criticals(proc, nodes)), 1)
+
+    def test_info_log_is_kept_for_trusted_activity(self):
+        monitor, alert_manager = _make_monitor()
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[]):
+            monitor._scan()
+        proc = _proc(1000, "bash", 0, ppid=1, exe="/usr/bin/bash", cmdline=["/bin/bash", "/usr/lib/apt/apt.systemd.daily"])
+        with patch("loki_protection.process_monitor.psutil.process_iter", return_value=[proc]), patch(
+            "loki_protection.process_monitor._script_is_root_protected", return_value=True
+        ):
+            monitor._scan()
+        types = [c.kwargs["event_type"] for c in alert_manager.alert.call_args_list]
+        self.assertEqual(types, ["root_process_spawn"])
+
+
 class ProcessMonitorMutualWhitelistTest(unittest.TestCase):
     """T4-1: Loki Hearing (ai-edr) 等との相互誤検知を避ける除外設定。"""
 
