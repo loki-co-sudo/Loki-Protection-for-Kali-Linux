@@ -10,6 +10,7 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 
 ### モジュールA: ネットワーク監視とアクティブ防御
 - 毎秒 `psutil` でリスニングポートを監視し、新規に開いたポートを検知（低重要度アラート）
+  - **`network.notify_loopback_listen`（既定 `true`）**: 開発ツールやテストランナーが毎回ランダムなポートで localhost 限定の待受を開閉すると、通知が止まらずアラート疲れになる。`false` にすると、**localhost（`127.0.0.0/8` / `::1` / `::ffff:127.x`）だけで待受している非rootプロセス**のデスクトップ通知だけを止める。ログ・イベント連携出力（`event_export`）は常に記録し、`details` に `bind_addrs`（bindアドレス）と `owner_uid`（所有者UID）も残る。次の場合は設定に関わらず**通知する**: `0.0.0.0` / `::` / LAN側アドレスで開くポート、同じポートで localhost と外向きが混在するもの、root所有、所有者を確認できないもの（pidが無い・短命プロセスで既に終了した等。安全側に倒す）。ESTABLISHED の検知・自動遮断には影響しない
 - Kali に対して外部から接続（Inbound / ESTABLISHED）してきた IP を検知し、`config.json` のホワイトリスト・信頼ネットワーク以外であれば **UFW で即座に自動遮断**（UFWの仕様で既存ルールが0件だと `insert 1` による最優先ルール挿入が失敗するため、その場合は自動的に末尾追加の deny ルールへフォールバックする）
 - **許可フロー（Authorized Flow）**: 「この送信元IPから、このTCPポートだけ」を**期限付き**で自動遮断の対象から外せます（`loki-protection allow-flow add <IP> <ポート> --ttl 1h`）。送信元IP全体を信頼する `whitelist_ips` とは別物で、一致しない通信（同じIPの別ポートなど）は従来どおり検知・遮断されます。詳細は「6.5 許可フロー」を参照
 - **出口（egress / outbound）監視**: 自ホストがリッスンしていないローカルポートから確立された ESTABLISHED 接続（＝自ホストから外部への発信）を検知し、宛先IPが `network.egress.whitelist_ips` / `trusted_networks` に含まれなければ **Critical アラート**を発報（リバースシェル・C2ビーコンの検知）。誤検知で自分の pentest 通信を止めないよう、既定では検知のみで自動遮断はしない（`network.egress.auto_block` で有効化可能）
@@ -248,6 +249,7 @@ Loki が検知したイベントを、ai-edr 等の外部ツールが取り込�
     "whitelist_ips": ["203.0.113.10"],       // 許可するターゲット/管理IP（単一IPまたはCIDR）
     "trusted_networks": ["127.0.0.0/8", "::1/128"],
     "monitored_ports_exclude": [22],          // 新規ポート監視から除外するポート
+    "notify_loopback_listen": true,           // falseでlocalhost限定の非root待受のデスクトップ通知だけ抑制（ログは常時記録。外向き・root・所有者不明は通知）
     "auto_block": true,                        // UFWによる自動遮断の有効/無効
     "protect_active_ssh_sessions_on_start": true,
     "block_cooldown_sec": 300,

@@ -45,6 +45,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # フォールバックする。"psutil"で強制的にポーリングのみ、"conntrack"で
         # 強制的にイベント購読を試み、それでも使えなければ同様にフォールバックする。
         "backend": "auto",
+        # localhost限定のLISTENによる「新規リスニングポート」のデスクトップ通知。開発ツールや
+        # テストランナーが毎回ランダムなポートを開閉して通知が止まらない環境では false にする。
+        # falseでもログ・event_exportは常に記録し、外部に開くポート・root所有・所有者不明の
+        # 待受は通知する（検知能力は落とさない）。既定 true は従来どおり全て通知。
+        "notify_loopback_listen": True,
         # 出口（egress/outbound）監視: リバースシェル・C2ビーコンは外向き接続で成立するため、
         # inbound とは別に確立済みのoutbound接続（自ホストがリッスンしていないローカルポート発）を監視する
         "egress": {

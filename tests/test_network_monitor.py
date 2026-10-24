@@ -95,6 +95,68 @@ class NetworkMonitorScanTest(unittest.TestCase):
         self.assertEqual(kwargs["event_type"], "new_listen_port")
         self.assertEqual(kwargs["severity"], "low")
 
+    def _scan_new_listener(self, bind_ips, *, uid, pid=1234, notify_loopback_listen=False):
+        monitor, alert_manager, _ = _make_monitor(notify_loopback_listen=notify_loopback_listen)
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()  # baseline
+        conns = [_conn(psutil.CONN_LISTEN, laddr=_addr(ip, 40000), pid=pid) for ip in bind_ips]
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=conns):
+            with patch.object(NetworkMonitor, "_safe_proc_name", return_value="python3"):
+                with patch.object(NetworkMonitor, "_safe_proc_uid", return_value=uid):
+                    monitor._scan()
+        alert_manager.alert.assert_called_once()
+        return alert_manager.alert.call_args.kwargs
+
+    def test_loopback_listener_notifies_by_default(self):
+        kwargs = self._scan_new_listener(["127.0.0.1"], uid=1000, notify_loopback_listen=True)
+        self.assertTrue(kwargs["notify"])
+
+    def test_loopback_only_non_root_listener_is_logged_without_notification(self):
+        kwargs = self._scan_new_listener(["127.0.0.1"], uid=1000)
+        self.assertFalse(kwargs["notify"])
+        self.assertEqual(kwargs["event_type"], "new_listen_port")
+        self.assertEqual(kwargs["details"]["bind_addrs"], ["127.0.0.1"])
+        self.assertEqual(kwargs["details"]["owner_uid"], 1000)
+
+    def test_loopback_variants_are_treated_as_loopback(self):
+        for ip in ("127.0.0.53", "::1", "::ffff:127.0.0.1"):
+            with self.subTest(ip=ip):
+                self.assertFalse(self._scan_new_listener([ip], uid=1000)["notify"])
+
+    def test_wildcard_listener_still_notifies(self):
+        for ip in ("0.0.0.0", "::"):
+            with self.subTest(ip=ip):
+                self.assertTrue(self._scan_new_listener([ip], uid=1000)["notify"])
+
+    def test_non_loopback_address_still_notifies(self):
+        self.assertTrue(self._scan_new_listener(["192.168.1.5"], uid=1000)["notify"])
+
+    def test_mixed_loopback_and_wildcard_on_same_port_notifies(self):
+        self.assertTrue(self._scan_new_listener(["127.0.0.1", "0.0.0.0"], uid=1000)["notify"])
+
+    def test_root_owned_loopback_listener_still_notifies(self):
+        self.assertTrue(self._scan_new_listener(["127.0.0.1"], uid=0)["notify"])
+
+    def test_unknown_owner_loopback_listener_still_notifies(self):
+        self.assertTrue(self._scan_new_listener(["127.0.0.1"], uid=None)["notify"])
+
+    def test_loopback_listener_without_pid_still_notifies(self):
+        # _safe_proc_uid をパッチせず、pidが無い場合の実挙動を確認する
+        monitor, alert_manager, _ = _make_monitor(notify_loopback_listen=False)
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+            monitor._scan()
+        conns = [_conn(psutil.CONN_LISTEN, laddr=_addr("127.0.0.1", 40000), pid=None)]
+        with patch("loki_protection.network_monitor.psutil.net_connections", return_value=conns):
+            monitor._scan()
+        self.assertTrue(alert_manager.alert.call_args.kwargs["notify"])
+
+    def test_safe_proc_uid_returns_none_when_process_is_gone(self):
+        with patch(
+            "loki_protection.network_monitor.psutil.Process", side_effect=psutil.NoSuchProcess(1)
+        ):
+            self.assertIsNone(NetworkMonitor._safe_proc_uid(1))
+        self.assertIsNone(NetworkMonitor._safe_proc_uid(None))
+
     def test_excluded_port_does_not_alert(self):
         monitor, alert_manager, firewall = _make_monitor()
         with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):

@@ -71,6 +71,10 @@ class NetworkMonitor(threading.Thread):
         # egressのCritical通知が鳴り続けアラート疲れを招くため、ログ・イベント連携出力は
         # 維持したままデスクトップ通知だけを止められるようにする（検知能力は変えない）。
         self._egress_notify = egress_cfg.get("notify", True)
+        # 開発ツール・テストランナー等が毎回ランダムなポートで立てる localhost 限定の
+        # 待受は、外部から到達できないためデスクトップ通知だけを抑える（ログ・event_export
+        # は常に記録する）。root所有・所有者不明・外部に開く待受は、この設定に関わらず通知する。
+        self._notify_loopback_listen = self._cfg.get("notify_loopback_listen", True)
         self._egress_last_action_time: dict[str, float] = {}
 
         self._backend_mode = self._cfg.get("backend", "auto")  # "auto" | "psutil" | "conntrack"
@@ -160,9 +164,12 @@ class NetworkMonitor(threading.Thread):
         conns = psutil.net_connections(kind="inet")
 
         current_listen_ports: set[int] = set()
+        # port -> そのポートでLISTENしている全bindアドレス（inbound/outbound判定には使わない）
+        listen_binds: dict[int, set[str]] = {}
         for conn in conns:
             if conn.status == psutil.CONN_LISTEN and conn.laddr:
                 current_listen_ports.add(conn.laddr.port)
+                listen_binds.setdefault(conn.laddr.port, set()).add(conn.laddr.ip)
 
         established_conns = [c for c in conns if c.status == psutil.CONN_ESTABLISHED and c.laddr and c.raddr]
         current_established: set[tuple[str, int, int]] = {
@@ -192,7 +199,7 @@ class NetworkMonitor(threading.Thread):
         for port in new_ports:
             if port in self._exclude_ports:
                 continue
-            self._on_new_listen_port(port, conns)
+            self._on_new_listen_port(port, conns, listen_binds.get(port, set()))
         self._prev_listen_ports = current_listen_ports
 
         new_established = current_established - self._handled_established
@@ -228,7 +235,7 @@ class NetworkMonitor(threading.Thread):
         for key in [k for k, t in self._flow_last_log.items() if now - t >= self._block_cooldown]:
             del self._flow_last_log[key]
 
-    def _on_new_listen_port(self, port: int, conns: list) -> None:
+    def _on_new_listen_port(self, port: int, conns: list, bind_addrs: set[str] | None = None) -> None:
         proc_name = "unknown"
         pid = None
         for c in conns:
@@ -236,13 +243,46 @@ class NetworkMonitor(threading.Thread):
                 pid = c.pid
                 proc_name = self._safe_proc_name(c.pid)
                 break
+        owner_uid = self._safe_proc_uid(pid)
+        binds = sorted(bind_addrs or ())
+        notify = True
+        if not self._notify_loopback_listen and self._is_loopback_only(binds):
+            # 通知を抑えてよいのは「localhost限定」かつ「root以外の所有者が確認できた」場合だけ。
+            # 所有者が不明（短命プロセスで既に消えた等）なら安全側に倒して通知する。
+            notify = owner_uid is None or owner_uid == 0
         self._alert.alert(
             event_type="new_listen_port",
             severity="low",
             title="新規リスニングポート検知",
             message=f"ポート {port} が新たに開かれました (プロセス: {proc_name}, PID: {pid})",
-            details={"port": port, "pid": pid, "process": proc_name},
+            details={
+                "port": port,
+                "pid": pid,
+                "process": proc_name,
+                "bind_addrs": binds,
+                "owner_uid": owner_uid,
+            },
+            notify=notify,
         )
+
+    @staticmethod
+    def _is_loopback_only(bind_addrs: list[str]) -> bool:
+        """そのポートのLISTENソケットが全てloopbackなら True。
+
+        `0.0.0.0` / `::` は全インターフェースで受けるため loopback ではない。同じポートに
+        loopback と外向きが混在する場合も False（外から届く待受が1つでもあれば通知対象）。
+        bindアドレスが取れない／解釈できない場合も False（安全側）。
+        """
+        if not bind_addrs:
+            return False
+        for raw in bind_addrs:
+            try:
+                addr = ipaddress.ip_address(normalize_ip(raw))
+            except ValueError:
+                return False
+            if not addr.is_loopback:
+                return False
+        return True
 
     def _on_inbound_connection(self, ip: str, remote_port: int, local_port: int, conns: list) -> None:
         if self._is_trusted(ip):
@@ -407,6 +447,16 @@ class NetworkMonitor(threading.Thread):
             },
             notify=self._egress_notify,
         )
+
+    @staticmethod
+    def _safe_proc_uid(pid: int | None) -> int | None:
+        """プロセスの実UID。pidが無い／既に消えた／権限不足なら None（呼び出し側は不明として扱う）。"""
+        if not pid:
+            return None
+        try:
+            return psutil.Process(pid).uids().real
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            return None
 
     @staticmethod
     def _safe_proc_name(pid: int | None) -> str:
