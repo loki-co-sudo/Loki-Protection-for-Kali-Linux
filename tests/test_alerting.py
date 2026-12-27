@@ -23,6 +23,30 @@ class AlertManagerTest(unittest.TestCase):
             alert.alert("test_event", "critical", "title", "message")
             mock_notify.assert_called_once()
 
+    def _notify_and_log(self, **kwargs):
+        logger = MagicMock()
+        alert = AlertManager(logger)
+        with patch("loki_protection.alerting.log_event") as log, patch.object(alert, "_desktop_notify") as notify:
+            alert.alert("test_event", "critical", "title", "本文", {"pid": 1}, **kwargs)
+        return log.call_args.args[3], notify
+
+    def test_notification_and_log_share_a_report_id(self):
+        # 通知を見た人が番号を伝えるだけで、相談された側が該当のログを探せるようにする
+        details, notify = self._notify_and_log()
+        self.assertRegex(details["report_id"], r"^[2-9A-HJKMNP-Z]{5}$")
+        shown = notify.call_args.args[1]
+        self.assertTrue(shown.startswith("本文\n"))
+        self.assertTrue(shown.endswith(f"相談用の番号: {details['report_id']}"))
+        self.assertEqual(details["message"], "本文")
+
+    def test_report_ids_differ_between_alerts(self):
+        self.assertEqual(len({self._notify_and_log()[0]["report_id"] for _ in range(50)}), 50)
+
+    def test_no_report_id_when_nothing_is_shown(self):
+        details, notify = self._notify_and_log(notify=False)
+        self.assertNotIn("report_id", details)
+        notify.assert_not_called()
+
     def test_notification_disabled_skips_desktop_notify(self):
         alert = AlertManager(self.logger, notification_enabled=False)
         with patch.object(alert, "_desktop_notify") as mock_notify:

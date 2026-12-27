@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+import secrets
 import subprocess
 from typing import Any
 
@@ -17,6 +18,10 @@ _URGENCY_MAP = {
     "warning": ("normal", "dialog-warning"),
     "critical": ("critical", "dialog-error"),
 }
+
+# 通知とログを結び付ける番号。口頭や手入力で伝えるため、見間違えやすい文字（0/O、1/I/L）を除く
+_REPORT_ID_CHARS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+_REPORT_ID_LENGTH = 5
 
 
 class AlertManager:
@@ -56,6 +61,10 @@ class AlertManager:
         full_details = dict(details or {})
         full_details.setdefault("title", title)
         full_details.setdefault("message", message)
+        shows_notification = notify and self._notification_enabled and severity != "info"
+        if shows_notification:
+            report_id = "".join(secrets.choice(_REPORT_ID_CHARS) for _ in range(_REPORT_ID_LENGTH))
+            full_details["report_id"] = report_id
 
         try:
             log_event(self._logger, event_type, severity, full_details)
@@ -69,9 +78,9 @@ class AlertManager:
                 # 連携出力の失敗でデーモンを落とさない（メインログへの記録は既に完了している）
                 pass
 
-        if notify and self._notification_enabled and severity != "info":
+        if shows_notification:
             try:
-                self._desktop_notify(title, message, severity)
+                self._desktop_notify(title, f"{message}\n相談用の番号: {report_id}", severity)
             except Exception:
                 # 通知の失敗はデーモンの停止理由にしない
                 pass
