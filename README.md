@@ -45,6 +45,11 @@ Kali Linux 環境における「外部からの逆ハッキング（カウンタ
 ### モジュールC: アラート・通知システム
 - `notify-send` によるデスクトップ通知（重要度に応じて urgency / アイコンを変更）
   - root デーモンから、ログイン中のグラフィカルセッションを `loginctl` で検出し、そのユーザーの D-Bus セッションへ通知します
+- **不審なroot権限プロセスの通知に、判断の材料を載せる**: コマンド名と番号だけでは正当なものか判断できないため、次を通知本文とログの `details` の両方に含めます。検知の条件は変えず、材料が「よくあるもの」に見えても通知は省かず、「安全」とも表示しません
+  - **起動元**（`parents`）: 親をたどって最大4つ。例 `sudo ← zsh（loki）`。Docker・systemd・sudo などの分かりやすい名前は、**実行ファイルの場所が一致するときだけ**使う（プロセス名は偽装できるため）。`/usr/` 以外から動くもの・削除済みのファイルから動くものは、その場所も出す
+  - **場所**（`place` / `container` / `service`）: このPC・systemdのサービス・Dockerのコンテナ名。コンテナ名はDockerの設定ファイルから名前だけを読む（環境変数などは取り出さない）
+  - **理由・回数・動作中か**（`seen_count` / `running`）: 回数は、同じ実行内容と場所の組を監視の開始後に数えたもの（再起動で0に戻る）。終了済みのものには `kill` を勧めず、動作中でも先に `ps -fp` での確認を勧める（番号は使い回されるため）。`running` は検知した時点の状態
+  - **限界**: 1秒間隔で調べるため、起動元が先に終わっていると「不明」になる。起動元が自然に見えても、正当とは限らない
 - **対応への導線（recommended_action）**: 検知して終わりにせず、「不審なら何をすればいいか／正当なら何をすればいいか」を具体的なコマンドや設定変更として、デスクトップ通知本文（末尾の `→` 行）とログの `details.recommended_action` 双方に含めます（`jq` 等で機械的に取り出すことも可能）。対象は `unknown_inbound_connection`（未知IPからの侵入） / `unknown_outbound_connection`（egress/リバースシェルの疑い） / `suspicious_root_process`（不審なroot権限プロセス） / `file_integrity_change`（重要ファイルの改ざん）の4種類。あくまで**提案**であり、遮断・kill・ホワイトリスト登録等の実行判断は常に利用者が行います（Loki Protection自身がプロセスkillや自動修復以上の対応を行うことはありません）
 - `/var/log/loki-protection.log` へ JSON Lines 形式の構造化ログを出力（書き込み権限が無い場合は自動的にフォールバックし、ログ出力の失敗でデーモンが停止することはありません）
   - 検知イベントだけでなく起動メッセージや権限警告などの運用ログも JSON オブジェクトに包んで記録するため、**ファイルの全行が JSON として parse 可能**です（`event_type: "operational"` として区別）。`jq` 等でそのまま処理できます
@@ -469,6 +474,7 @@ loki_protection/
   integrity_monitor.py モジュールB-1: ファイル整合性監視
   file_protection.py    モジュールB-1: immutable/restore予防オプション（opt-in）
   process_monitor.py   モジュールB-2: root権限プロセス監査
+  process_context.py   不審なrootプロセスの通知に載せる、起動元・場所などの調査
   sd_watchdog.py        systemd死活監視連携（sd_notify, クラッシュマーカー）
 config/config.example.json  設定ファイルのテンプレート
 loki_protection/systemd/loki-protection.service

@@ -10,6 +10,7 @@ from typing import Any
 import psutil
 
 from .alerting import AlertManager
+from .process_context import ProcessContext, collect_context, describe, display_text
 
 # systemd自身が管理する短命ワーカープールの親プロセス名。これらの子(systemd-userwork:,
 # (udev-worker)等)はroot権限で1秒間隔のスキャンのたびに大量生成・消滅するため、
@@ -49,6 +50,7 @@ _TRUSTED_INTERPRETERS = frozenset(
     {"/bin/sh", "/usr/bin/sh", "/bin/dash", "/usr/bin/dash", "/bin/bash", "/usr/bin/bash", "/usr/bin/python3"}
 )
 _MAX_ANCESTOR_DEPTH = 12
+_MAX_SEEN_COUNTS = 1000
 
 
 def _script_is_root_protected(script: str) -> bool:
@@ -99,6 +101,8 @@ class ProcessMonitor(threading.Thread):
 
         self._known_pids: set[int] = set()
         self._baseline_done = False
+        # (コマンドライン, 場所) -> 監視を始めてから検知した回数。通知に載せるだけで、判定には使わない
+        self._seen_counts: dict[tuple[str, str], int] = {}
 
     def run(self) -> None:
         while not self._stop_event.is_set():
@@ -162,9 +166,11 @@ class ProcessMonitor(threading.Thread):
 
         # T4-1: ai-edr等、既知の正当なroot権限ツールはCritical判定から除外する
         # （root起動ログ自体は無害なので log_all_root_spawns による通常記録は継続する）
+        looks_suspicious = not self._is_ignored(cmd_str, exe) and self._is_suspicious(name, cmdline)
+        # 短命なプロセスが消える前に、ログの書き込みや他の判定より先に調べる
+        context = self._collect_context(pid, ppid) if looks_suspicious else ProcessContext()
         is_suspicious = (
-            not self._is_ignored(cmd_str, exe)
-            and self._is_suspicious(name, cmdline)
+            looks_suspicious
             and not self._is_package_management_activity(pid, cmdline, exe, ppid)
         )
 
@@ -178,24 +184,7 @@ class ProcessMonitor(threading.Thread):
             )
 
         if is_suspicious:
-            recommended_action = (
-                f"不審なら終了: sudo kill -9 {pid} "
-                f"／ 正当なツール（ai-edr等）なら誤検知防止に config.json の "
-                f"process.ignore_cmdline_substrings へ実行ファイルの絶対パスを追加"
-            )
-            self._alert.alert(
-                event_type="suspicious_root_process",
-                severity="critical",
-                title="🚨 不審なroot権限プロセスを検知",
-                message=f"不審なプロセス '{cmd_str}' (PID {pid}) がroot権限で起動しました\n→ {recommended_action}",
-                details={
-                    "pid": pid,
-                    "ppid": ppid,
-                    "name": name,
-                    "cmdline": cmd_str,
-                    "recommended_action": recommended_action,
-                },
-            )
+            self._alert_suspicious(pid, ppid, name, cmdline, cmd_str, context)
         elif not self._alert_on_suspicious_only:
             # 詳細モード: 不審リスト以外のroot権限プロセス起動もデスクトップ通知する
             self._alert.alert(
@@ -205,6 +194,66 @@ class ProcessMonitor(threading.Thread):
                 message=f"{cmd_str} (PID {pid}) がroot権限で起動しました",
                 details={"pid": pid, "ppid": ppid, "name": name, "cmdline": cmd_str},
             )
+
+    def _collect_context(self, pid: int, ppid: int | None) -> ProcessContext:
+        try:
+            return collect_context(pid, ppid)
+        except Exception as exc:  # 補足情報が取れないことを理由に、検知そのものを失わない
+            if self._logger:
+                self._logger.warning(f"プロセスの補足情報を取得できませんでした (PID {pid}): {exc}")
+            return ProcessContext()
+
+    def _count(self, key: tuple[str, str]) -> int:
+        count = self._seen_counts.pop(key, 0) + 1
+        if len(self._seen_counts) >= _MAX_SEEN_COUNTS:
+            del self._seen_counts[next(iter(self._seen_counts))]  # 最も長く見ていないものから忘れる
+        self._seen_counts[key] = count
+        return count
+
+    def _alert_suspicious(
+        self, pid: int, ppid: int | None, name: str, cmdline: list[str], cmd_str: str, context: ProcessContext
+    ) -> None:
+        count = self._count((cmd_str, context.place))
+        times = "監視を始めてから初めて" if count == 1 else f"監視を始めてから{count}回目"
+        matched = name if name.lower() in self._suspicious_names else os.path.basename(cmdline[0])
+        if context.running:
+            # 番号は終了後に別のプロセスへ使い回されるため、止める前に同じものかを確かめてもらう
+            recommended_action = (
+                f"心当たりがなければ、まず確認: ps -fp {pid} "
+                f"／ 内容が同じで不審なら終了: sudo kill -9 {pid}"
+            )
+        else:
+            recommended_action = "すでに終了しています。心当たりがなければ、起動元と実行内容を調べてください"
+        self._alert.alert(
+            event_type="suspicious_root_process",
+            severity="critical",
+            title=f"🚨 rootで {display_text(matched)} が動きました（{context.place}）",
+            message=(
+                # 実行内容は起動した側が自由に書けるため、調べた事実（起動元）を先に置き、範囲を囲んで示す
+                f"起動元: {context.parent_text}\n"
+                f"実行内容: 「{display_text(cmd_str)}」\n"
+                f"理由: {describe(matched)}\n"
+                f"回数: {times}\n"
+                f"→ {recommended_action}"
+            ),
+            details={
+                "pid": pid,
+                "ppid": ppid,
+                "name": name,
+                "cmdline": cmd_str,
+                "place": context.place,
+                "container": context.container,
+                "service": context.service,
+                "parents": context.parents,
+                "seen_count": count,
+                "running": context.running,
+                "recommended_action": recommended_action,
+                "ignore_hint": (
+                    "正当なツールの誤検知を除外する場合は config.json の "
+                    "process.ignore_cmdline_substrings へ実行ファイルの絶対パスを追加"
+                ),
+            },
+        )
 
     def _is_package_management_activity(self, pid: int, cmdline: list[str], exe: str | None, ppid: int | None) -> bool:
         """自分自身、または祖先のどれかが、rootで動くOS標準のパッケージ管理プロセスか。

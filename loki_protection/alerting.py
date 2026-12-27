@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import subprocess
 from typing import Any
@@ -79,7 +80,11 @@ class AlertManager:
         urgency, icon = _URGENCY_MAP.get(severity, _URGENCY_MAP["warning"])
         target = self._resolve_graphical_session()
 
-        base_cmd = ["notify-send", "-u", urgency, "-i", icon, "-a", "Loki Protection", title, message]
+        # 本文は通知の画面でタグとして解釈される。コマンドラインの `&&` や `<` で表示が崩れたり、
+        # 検知した側の文字列で表示を細工されたりしないように、文字として渡す。
+        # notify-sendは本文の `\\n` 等を改行などへ戻すので、バックスラッシュも文字のまま残す。
+        body = html.escape(message, quote=False).replace("\\", "\\\\")
+        base_cmd = ["notify-send", "-u", urgency, "-i", icon, "-a", "Loki Protection", title, body]
 
         if target is None:
             # グラフィカルセッションが見つからない場合（ヘッドレス等）は現在のユーザーで直接試みる
