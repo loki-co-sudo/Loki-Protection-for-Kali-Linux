@@ -51,6 +51,7 @@ sudo cp -a /etc/ufw /root/ufw-backup-$(date +%Y%m%d%H%M%S)
 | 5 | **省略**（Surface連携が別の方法で解決したため。`192.168.40.39` のdeny・許可フローは作っていない） |
 | 6・7 | 完了（テスト専用宛先 `192.0.2.1:65000`）。成功判定すべて通過 |
 | 追加配備 | SIGTERM修正と、回収の `ufw status numbered` の自己誤検知の除外（INC-20261004-001）を含む `authorized-flow-impl-1-8-gc9576ad` を配備済み（`current`）。`previous` は動作確認済みの `authorized-flow-impl-1-3-g9ab1f94`、`pre-authorized-flow` のvenvも残している |
+| 追加配備（2026-12-27） | 短命なlocalhost待受の所有者を補う `authorized-flow-impl-1-12-g0d7561a` をHiroが配備（`current`）。`previous` は `authorized-flow-impl-1-11-g26112a8`。15:04に再起動し、`active`・`NRestarts=0`、エラーの記録なし。短命な待受での通知の減り方は、隔離したネットワークでだけ確認し、実機では未確認 |
 | 8 | **未判断**。手動ルール `[7] temporary-vod-transfer` と `192.168.40.39` のdenyは残っている。要否はひろが判断 |
 
 `ufw allow` / `delete` を伴う許可の追加・回収が、プロセス監視にCritical通知を出すかは未確認（許可フローを実運用で使ったときに確認する）。
