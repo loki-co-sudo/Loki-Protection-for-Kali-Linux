@@ -69,6 +69,12 @@ class NetworkMonitorTrustTest(unittest.TestCase):
 
 
 class NetworkMonitorScanTest(unittest.TestCase):
+    def setUp(self):
+        # 実機のソケット一覧に結果が左右されないようにする（一覧を使うテストは個別に差し替える）
+        patcher = patch("loki_protection.network_monitor._PROC_NET_TCP_FILES", ())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_baseline_scan_does_not_alert(self):
         monitor, alert_manager, firewall = _make_monitor()
         conns = [
@@ -149,6 +155,106 @@ class NetworkMonitorScanTest(unittest.TestCase):
         with patch("loki_protection.network_monitor.psutil.net_connections", return_value=conns):
             monitor._scan()
         self.assertTrue(alert_manager.alert.call_args.kwargs["notify"])
+
+    # --- 持ち主のプロセスが分からないとき、カーネルのソケット一覧で補う ---
+    def _scan_ownerless_listener(self, rows, *, bind_ip="127.0.0.1", pid=None):
+        """pidの分からない待受（ポート40000）を、与えた /proc/net/tcp の内容で判定させる。"""
+        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "tcp"
+            table.write_text(header + "".join(rows), encoding="ascii")
+            monitor, alert_manager, _ = _make_monitor(notify_loopback_listen=False)
+            files = (str(table), str(Path(tmp) / "tcp6-missing"))
+            with patch("loki_protection.network_monitor._PROC_NET_TCP_FILES", files):
+                with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+                    monitor._scan()
+                conns = [_conn(psutil.CONN_LISTEN, laddr=_addr(bind_ip, 40000), pid=pid)]
+                with patch("loki_protection.network_monitor.psutil.net_connections", return_value=conns):
+                    monitor._scan()
+        return alert_manager.alert.call_args.kwargs
+
+    @staticmethod
+    def _tcp_row(uid, *, port=40000, state="0A"):
+        return (
+            f"   0: 0100007F:{port:04X} 00000000:0000 {state} 00000000:00000000 "
+            f"00:00000000 00000000 {uid:5d}        0 123456 1 0000000000000000 100 0 0 10 0\n"
+        )
+
+    def test_ownerless_listener_uses_socket_uid(self):
+        kwargs = self._scan_ownerless_listener([self._tcp_row(1000)])
+        self.assertFalse(kwargs["notify"])
+        self.assertEqual(kwargs["details"]["owner_uid"], 1000)
+        self.assertEqual(kwargs["details"]["owner_source"], "socket")
+
+    def test_vanished_process_uses_socket_uid(self):
+        with patch("loki_protection.network_monitor.psutil.Process", side_effect=psutil.NoSuchProcess(1)):
+            self.assertFalse(self._scan_ownerless_listener([self._tcp_row(1000)], pid=1)["notify"])
+
+    def test_ownerless_root_socket_still_notifies(self):
+        for rows in ([self._tcp_row(0)], [self._tcp_row(1000), self._tcp_row(0)]):
+            with self.subTest(rows=len(rows)):
+                kwargs = self._scan_ownerless_listener(rows)
+                self.assertTrue(kwargs["notify"])
+                self.assertEqual(kwargs["details"]["owner_uid"], 0)
+
+    def test_ownerless_external_listener_still_notifies(self):
+        self.assertTrue(self._scan_ownerless_listener([self._tcp_row(1000)], bind_ip="0.0.0.0")["notify"])
+
+    def test_socket_owners_are_read_once_before_any_alert(self):
+        # 1件ごとに読み直すと、通知を送っている間に後ろの待受が消えてしまう
+        monitor, alert_manager, _ = _make_monitor(notify_loopback_listen=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "tcp"
+            table.write_text("header\n" + self._tcp_row(1000) + self._tcp_row(1000, port=40001), encoding="ascii")
+            alert_manager.alert.side_effect = lambda **_: table.write_text("header\n", encoding="ascii")
+            with patch("loki_protection.network_monitor._PROC_NET_TCP_FILES", (str(table),)):
+                with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+                    monitor._scan()
+                conns = [_conn(psutil.CONN_LISTEN, laddr=_addr("127.0.0.1", p), pid=None) for p in (40000, 40001)]
+                with patch("loki_protection.network_monitor.psutil.net_connections", return_value=conns):
+                    monitor._scan()
+        self.assertEqual([c.kwargs["notify"] for c in alert_manager.alert.call_args_list], [False, False])
+
+    def _scan_with_table_changing_during_snapshot(self, before, after):
+        """psutilが調べている間に、ソケット一覧が before から after へ変わる状況を作る。"""
+        monitor, alert_manager, _ = _make_monitor(notify_loopback_listen=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "tcp"
+            with patch("loki_protection.network_monitor._PROC_NET_TCP_FILES", (str(table),)):
+                with patch("loki_protection.network_monitor.psutil.net_connections", return_value=[]):
+                    monitor._scan()
+                table.write_text("header\n" + "".join(before), encoding="ascii")
+
+                def snapshot(kind):
+                    table.write_text("header\n" + "".join(after), encoding="ascii")
+                    return [_conn(psutil.CONN_LISTEN, laddr=_addr("127.0.0.1", 40000), pid=None)]
+
+                with patch("loki_protection.network_monitor.psutil.net_connections", side_effect=snapshot):
+                    monitor._scan()
+        return alert_manager.alert.call_args.kwargs
+
+    def test_listener_closed_during_snapshot_uses_uid_read_before_it(self):
+        self.assertFalse(self._scan_with_table_changing_during_snapshot([self._tcp_row(1000)], [])["notify"])
+
+    def test_root_seen_on_either_side_of_snapshot_still_notifies(self):
+        user, root = [self._tcp_row(1000)], [self._tcp_row(0)]
+        for before, after in ((root, []), (user, root), (root, user)):
+            with self.subTest(before=before, after=after):
+                self.assertTrue(self._scan_with_table_changing_during_snapshot(before, after)["notify"])
+
+    def test_undetermined_socket_owner_still_notifies(self):
+        cases = {
+            "一覧に無い": [],
+            "別のポート": [self._tcp_row(1000, port=40001)],
+            "待受ではない": [self._tcp_row(1000, state="01")],
+            "持ち主が複数": [self._tcp_row(1000), self._tcp_row(1001)],
+            "読めない行": [self._tcp_row(1000), "   1: broken 0A\n"],
+        }
+        for name, rows in cases.items():
+            with self.subTest(name):
+                kwargs = self._scan_ownerless_listener(rows)
+                self.assertTrue(kwargs["notify"])
+                self.assertIsNone(kwargs["details"]["owner_uid"])
 
     def test_safe_proc_uid_returns_none_when_process_is_gone(self):
         with patch(

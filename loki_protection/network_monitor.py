@@ -20,6 +20,8 @@ from .net_utils import normalize_ip
 # requires-python = ">=3.9" を満たすため、実行時評価される型エイリアスは Union で書く。
 _IpOrNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 
+_PROC_NET_TCP_FILES = ("/proc/net/tcp", "/proc/net/tcp6")
+
 
 class NetworkMonitor(threading.Thread):
     def __init__(
@@ -161,6 +163,8 @@ class NetworkMonitor(threading.Thread):
                 self._conntrack_source.stop()
 
     def _scan(self) -> None:
+        # 待受の所有者は、psutilが調べる前後のソケット一覧からも補う（下の new_ports を参照）
+        socket_uids = self._read_listen_socket_uids()
         conns = psutil.net_connections(kind="inet")
 
         current_listen_ports: set[int] = set()
@@ -196,10 +200,16 @@ class NetworkMonitor(threading.Thread):
             return
 
         new_ports = current_listen_ports - self._prev_listen_ports
+        # psutilの1回の取得には数百msかかることがあり、その間に現れた待受はpidが分からず、
+        # 終わったプロセスは所有者を調べられない。ソケット自体が持つ所有者UIDで補う。
+        # 1件ごとに読むと、通知を送っている間に後ろの待受が消えるため、ここで1回だけ読む。
+        if new_ports:
+            for port, uids in self._read_listen_socket_uids().items():
+                socket_uids.setdefault(port, set()).update(uids)
         for port in new_ports:
             if port in self._exclude_ports:
                 continue
-            self._on_new_listen_port(port, conns, listen_binds.get(port, set()))
+            self._on_new_listen_port(port, conns, listen_binds.get(port, set()), socket_uids.get(port))
         self._prev_listen_ports = current_listen_ports
 
         new_established = current_established - self._handled_established
@@ -235,7 +245,13 @@ class NetworkMonitor(threading.Thread):
         for key in [k for k, t in self._flow_last_log.items() if now - t >= self._block_cooldown]:
             del self._flow_last_log[key]
 
-    def _on_new_listen_port(self, port: int, conns: list, bind_addrs: set[str] | None = None) -> None:
+    def _on_new_listen_port(
+        self,
+        port: int,
+        conns: list,
+        bind_addrs: set[str] | None = None,
+        socket_uids: set[int] | None = None,
+    ) -> None:
         proc_name = "unknown"
         pid = None
         for c in conns:
@@ -244,6 +260,10 @@ class NetworkMonitor(threading.Thread):
                 proc_name = self._safe_proc_name(c.pid)
                 break
         owner_uid = self._safe_proc_uid(pid)
+        owner_source = "process" if owner_uid is not None else None
+        if owner_uid is None:
+            owner_uid = self._single_owner(socket_uids)
+            owner_source = "socket" if owner_uid is not None else None
         binds = sorted(bind_addrs or ())
         notify = True
         if not self._notify_loopback_listen and self._is_loopback_only(binds):
@@ -261,6 +281,7 @@ class NetworkMonitor(threading.Thread):
                 "process": proc_name,
                 "bind_addrs": binds,
                 "owner_uid": owner_uid,
+                "owner_source": owner_source,
             },
             notify=notify,
         )
@@ -457,6 +478,35 @@ class NetworkMonitor(threading.Thread):
             return psutil.Process(pid).uids().real
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             return None
+
+    @staticmethod
+    def _read_listen_socket_uids() -> dict[int, set[int]]:
+        """カーネルのソケット一覧から、待受ポートごとの所有者UIDを得る。読めなければ空。"""
+        uids: dict[int, set[int]] = {}
+        for path in _PROC_NET_TCP_FILES:
+            try:
+                with open(path, encoding="ascii") as table:
+                    next(table, None)  # 見出し
+                    for line in table:
+                        fields = line.split()
+                        # 1=ローカルのアドレス:ポート（16進）、3=状態（0A=LISTEN）、7=uid
+                        if fields[3] != "0A":
+                            break  # カーネルは待受を先に並べる。後続の大量のTIME_WAIT等は読まない
+                        uids.setdefault(int(fields[1].rsplit(":", 1)[1], 16), set()).add(int(fields[7]))
+            except FileNotFoundError:
+                continue  # IPv6が無効な環境では tcp6 が無い
+            except (OSError, ValueError, IndexError):
+                return {}
+        return uids
+
+    @staticmethod
+    def _single_owner(uids: set[int] | None) -> int | None:
+        """rootのソケットが1つでもあれば0。居ない・複数の所有者がいる場合は None（不明）。"""
+        if not uids:
+            return None
+        if 0 in uids:
+            return 0
+        return next(iter(uids)) if len(uids) == 1 else None
 
     @staticmethod
     def _safe_proc_name(pid: int | None) -> str:
