@@ -1,25 +1,19 @@
+# Loki Protection for Kali Linux
+
+常駐の監視・防御ツール。このリポジトリは**公開**なので、秘密情報、実機の設定値（除外や許可先の実値）、未修正の弱点の具体的な突き方を、
+コード・文書・コミット文に書かない。
+
 ## 開発環境と稼働環境（最初に必ず読む）
 
-`~/projects/Loki-Protection-for-Kali-Linux`（稼働側の作業ツリー）は、現在 **editable install を通じて、実機の
-`loki-protection.service`（root）が直接読むコード**です。ここでブランチを切り替える・コミットする・`git pull` する
-だけで、次に起動するプロセスとデーモンの再起動（`Restart=always` によるクラッシュ復帰を含む）が、未承認のコードを
-読みます。また、rootで動くプロセスがホーム配下のコードを実行しているため、ここは一般ユーザー権限のプロセスから
-書き換えられうる点でも注意が必要です（詳細は `docs/DEPLOYMENT_SEPARATION.md`）。
+実機の `loki-protection.service`（root）は、`/opt/loki-protection/current` が指す配備版（root 所有、非 editable）で動く。
+どの版かは `readlink /opt/loki-protection/current` で分かる。背景は `docs/DEPLOYMENT_SEPARATION.md`。
 
-- **稼働側の作業ツリーでは作業しない**。`git switch` / `checkout` / `pull` / `commit` / `merge` / `rebase` を含む、
-  ファイルを変える git 操作もしない。ここは `live/pre-authorized-flow`（タグ `pre-authorized-flow` = 旧コード）に固定する。
-  触る前に `git -C ~/projects/Loki-Protection-for-Kali-Linux branch --show-current` が `live/pre-authorized-flow`
-  であることを確認し、違えば**何もせず**ひろへ報告する。
-- **開発は git worktree で行う**: `~/projects/.worktrees/lp-authorized-flow`（ブランチ `feature/authorized-flow`）。
-  worktree で `python3 -m pytest` を実行すると、カレントディレクトリが `sys.path` の先頭に入るため、稼働側ではなく
-  worktree のコードが読まれる。
-- **`master` は稼働側へ切り替えない**。`master` には許可フロー（実機未適用）が含まれる。実機への適用は
-  `docs/AUTHORIZED_FLOW_ROLLOUT.md` の段階ごとに、ひろの承認を得てから行う。
-- 以下の「コミット規約」の「commit と push まで行う」は、**稼働側の作業ツリーには適用しない**（そこでは何も
-  コミットしない）。許可フローの実装が適用承認を得るまでは、`feature/authorized-flow` で開発する。
-- ロールバックの基準点は `master` ではなく、タグ `pre-authorized-flow`（= `live/pre-authorized-flow`、旧コード）。
-  `master` は許可フロー実装を既に含む（`feature/authorized-flow` は `master` に数コミット足したもの）。
-  `master` へのマージ・push は、ひろの明示的な指示があるときだけ行う。
+- **`~/projects/Loki-Protection-for-Kali-Linux`（本体の作業ツリー）では作業しない**。`live/pre-authorized-flow`（タグ
+  `pre-authorized-flow` = 旧コード）に固定してあり、`git switch` / `pull` / `commit` / `merge` / `rebase` など、ファイルを変える git 操作もしない。
+  触る前に `git branch --show-current` で確認し、違うブランチなら**何もせず** Hiro へ報告する。
+- **開発は `~/projects/.worktrees/` の git worktree で行う**。どのブランチが実機の版を含むかは、配備版の ID のコミットを
+  `git branch --contains` で調べて選ぶ（`master` は実機の版より古いことがある）。
+- `master` へのマージ・push は、Hiro の明示的な指示があるときだけ行う。
 
 ## 実機への適用は人間の承認制（エージェントの禁止事項）
 
@@ -46,39 +40,20 @@ unitの整合を確かめるテスト）の**無断での無効化・弱体化**
 （`~/projects/AGENTS.md` の「Agent behavior」と同じ）。実機適用の手順書は `docs/AUTHORIZED_FLOW_ROLLOUT.md`
 （各Stageが承認ゲート）。
 
-## 開発ルール
+## 検証
 
-- **機能や挙動を変更したら、毎回 `README.md` も同じ変更で更新する**（コミット前に。日本語で）。README を「完了の定義」に含めること。
+```bash
+python3 -m pytest    # worktree のルートで実行する（worktree 側のコードが読まれる）
+```
 
-### ループ開発（すべてのコーディングタスクに適用）
+配備物（wheel・同梱ファイル）に関わる変更では、`git archive` したクリーンなディレクトリで wheel をビルドし、スクラッチの venv で動作を確かめる。
 
-コーディングは1回きりの「直線」ではなく、チェックが通るまで回す「ループ」で行う:
+## 進め方
 
-1. 【変更】コードを修正・追加する。
-2. 【検証】`python3 -m pytest` を実行する（worktree のルートで実行すると、稼働側ではなくworktreeのコードが読まれる）。
-   配備物（wheel・同梱ファイル）に関わる変更では、`git archive` したクリーンなディレクトリでwheelをビルドし、スクラッチの venv で動作確認する。
-3. 【修正】失敗したらエラーログを読み、原因を特定して直し、手順2へ戻る。
+- 機能や挙動を変えたら、同じコミットで `README.md` を日本語で更新する。
+- 検証が通ったら、開発ブランチへの commit と push まで行ってよい（止められた場合と、元に戻せない操作を含む場合を除く）。
 
-停止条件:
-- 【成功】すべて通過したときだけ「完了」と報告する。**通過した出力（末尾）を証拠として添える**。
-- 【上限】ループは最大 **5 回**。使い切ったら止めて、何が残っているかを報告する。
-- 【手詰まり】**同じエラーが2回連続**したら思考の固着と判断して止め、別コンテキスト
-  （新しいセッション/会話）での修復を提案する。
+## 記事化
 
-絶対禁止:
-- チェック出力（通過の証拠）なしで「完了」と報告すること。
-- テストを通すためにアサーションを削除・弱体化・スキップすること。直すのはコードであり、評価基準ではない。
-
-## コミット規約
-
-- コミットメッセージは **English のプレフィックス**（`feat:` / `fix:` / `chore:` / `docs:` / `refactor:` など）+ **日本語の説明**で書く。
-  - 例: `feat: AIチャットのストリーミング応答に対応`
-- **AIエージェントは、実装(タスク)が終わったら特別な理由がない限り commit と push まで行う**。
-  - 例外: ユーザーが明示的に止めた場合、破壊的で不可逆な操作を含む場合、チェックが未通過の場合。
-
-## 記事化について
-
-機能が一区切りしたら、`~/projects/Loki-Saga`(技術記事の下書きリポジトリ)への記事化を
-聞かれなくても提案してよい。**このリポジトリは非公開のまま**なので、記事に実装コード
-そのものは載せない(設計判断・学びの言語化にとどめる)。公開の可否は必ずチャットで確認
-する。詳細は `Loki-Saga/AGENTS.md` 参照。
+機能が一区切りしたら、`~/projects/Loki-Saga` への記事化を提案してよい。このリポジトリは公開だが、記事には実装コードを載せず、
+設計判断と学びに絞る。公開の可否は記事ごとにチャットで確認する（`Loki-Saga/AGENTS.md`）。
