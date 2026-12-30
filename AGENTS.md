@@ -7,6 +7,7 @@
 
 実機の `loki-protection.service`（root）は、`/opt/loki-protection/current` が指す配備版（root 所有、非 editable）で動く。
 どの版かは `readlink /opt/loki-protection/current` で分かる。背景は `docs/DEPLOYMENT_SEPARATION.md`。
+この文書と `docs/AUTHORIZED_FLOW_ROLLOUT.md` が手元のブランチに無いときは、`feature/root-process-context` にある。
 
 - **`~/projects/Loki-Protection-for-Kali-Linux`（本体の作業ツリー）では作業しない**。`live/pre-authorized-flow`（タグ
   `pre-authorized-flow` = 旧コード）に固定してあり、`git switch` / `pull` / `commit` / `merge` / `rebase` など、ファイルを変える git 操作もしない。
